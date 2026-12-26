@@ -4,11 +4,24 @@ import "dotenv/config";
 import { sql } from "drizzle-orm";
 import { db, closeDatabase } from "./db/client.js";
 import matchesRoutes from "./routes/matches.js";
+import { createDemoSimulator } from "./balls/demo-simulator.js";
+import websocket from "@fastify/websocket";
 import jwt from "@fastify/jwt";
 import authRoutes from "./routes/auth.js";
+import liveRoutes from "./routes/live.js";
 
 const app = Fastify({
   logger: true,
+});
+
+const demoSimulator = createDemoSimulator(app.log);
+
+app.addHook("onClose", async () => {
+  demoSimulator.stop();
+});
+
+app.register(websocket, {
+  options: { maxPayload: 1_024 },
 });
 
 const jwtSecret = process.env.JWT_SECRET;
@@ -28,12 +41,13 @@ app.register(cors, {
 });
 
 app.register(authRoutes, { prefix: "/api/auth" });
+app.register(liveRoutes);
 
 app.get("/api/health", async () => {
   return { status: "ok" };
 });
 
-app.register(matchesRoutes, { prefix: "/api" });
+app.register(matchesRoutes, { prefix: "/api", simulator: demoSimulator });
 
 const start = async () => {
   try {
@@ -41,6 +55,7 @@ const start = async () => {
     app.log.info("Database connection established");
 
     await app.listen({ host: "127.0.0.1", port: 4000 });
+    demoSimulator.start();
   } catch (error) {
     app.log.error(error);
     await closeDatabase();

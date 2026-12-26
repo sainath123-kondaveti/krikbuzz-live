@@ -49,8 +49,8 @@ export default function Home() {
         </h1>
 
         <p className="mt-4 max-w-2xl text-base leading-7 text-zinc-600 dark:text-zinc-300">
-          Follow matches in one place. This is the Day 1 demo; ball-by-ball
-          updates will appear once the match feed is running.
+          Follow the score and every delivery live. The feed is saved by the
+          API and replayed when you reconnect.
         </p>
 
         <MatchList />
