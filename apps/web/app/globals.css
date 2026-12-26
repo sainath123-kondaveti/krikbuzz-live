@@ -22,3 +22,22 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+.pitch-lines {
+  background:
+    repeating-linear-gradient(115deg, transparent 0 38px, rgb(94 234 212 / 0.045) 39px 40px, transparent 41px 76px),
+    radial-gradient(ellipse at 85% 0%, rgb(16 185 129 / 0.22), transparent 55%);
+}
+
+.account-dialog::backdrop {
+  background: rgb(15 23 42 / 0.55);
+  backdrop-filter: blur(3px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

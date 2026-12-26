@@ -1,6 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { isChatMessage, useChatHistory } from "./use-chat-history";
+import { addDeliveryToScore, calculateInningsScore, type InningsScore } from "./scoring";
+import { getPublicJson } from "./public-data-cache";
 
 export type Ball = {
   id: string;
@@ -19,6 +22,9 @@ export type Ball = {
   isWicket: boolean;
   dismissedBatter: string | null;
   createdAt: string;
+  commentary?: string | null;
+  commentarySource?: "ai" | "fallback" | null;
+  deliveryDetail?: { lineLength: string; shot: string | null; dismissal: "bowled" | "caught" | "lbw" | null } | null;
 };
 
 export type LiveFeedStatus =
@@ -30,9 +36,13 @@ export type LiveFeedStatus =
 
 type FeedState = {
   balls: Ball[];
+  score: InningsScore;
+  hasSnapshot: boolean;
   lastAppliedSeq: number;
   status: LiveFeedStatus;
   error: string | null;
+  predictionUpdateVersion: number;
+  lastPredictionScored: { innings: number; over: number } | null;
 };
 
 type HistoryPage = {
@@ -46,11 +56,22 @@ type BallEnvelope = {
   ball: Ball;
 };
 
+type PredictionScoredEvent = {
+  type: "prediction_scored";
+  matchId: string;
+  innings: number;
+  over: number;
+};
+
 const emptyFeed = (): FeedState => ({
   balls: [],
+  score: calculateInningsScore([]),
+  hasSnapshot: false,
   lastAppliedSeq: 0,
   status: "connecting",
   error: null,
+  predictionUpdateVersion: 0,
+  lastPredictionScored: null,
 });
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -80,7 +101,16 @@ function isBall(value: unknown): value is Ball {
     typeof value.isLegal === "boolean" &&
     typeof value.isWicket === "boolean" &&
     (value.dismissedBatter === null || typeof value.dismissedBatter === "string") &&
-    typeof value.createdAt === "string"
+    typeof value.createdAt === "string" &&
+    (value.commentary === undefined || value.commentary === null ||
+      (typeof value.commentary === "string" && value.commentary.length <= 500)) &&
+    (value.commentarySource === undefined || value.commentarySource === null ||
+      value.commentarySource === "ai" || value.commentarySource === "fallback") &&
+    (value.deliveryDetail === undefined || value.deliveryDetail === null ||
+      (isRecord(value.deliveryDetail) && typeof value.deliveryDetail.lineLength === "string" &&
+        value.deliveryDetail.lineLength.length <= 60 &&
+        (value.deliveryDetail.shot === null || (typeof value.deliveryDetail.shot === "string" && value.deliveryDetail.shot.length <= 60)) &&
+        [null, "bowled", "caught", "lbw"].includes(value.deliveryDetail.dismissal as string | null)))
   );
 }
 
@@ -115,6 +145,23 @@ function parseBallEnvelope(value: unknown, matchId: string): BallEnvelope | null
   return value as BallEnvelope;
 }
 
+function parsePredictionScoredEvent(
+  value: unknown,
+  matchId: string,
+): PredictionScoredEvent | null {
+  if (
+    !isRecord(value) ||
+    value.type !== "prediction_scored" ||
+    value.matchId !== matchId ||
+    !Number.isSafeInteger(value.innings) ||
+    !Number.isSafeInteger(value.over)
+  ) {
+    return null;
+  }
+
+  return value as PredictionScoredEvent;
+}
+
 function getSocketUrl(apiBaseUrl: string, matchId: string, since: number): string {
   const url = new URL(`${apiBaseUrl}/ws`);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -123,17 +170,24 @@ function getSocketUrl(apiBaseUrl: string, matchId: string, since: number): strin
   return url.toString();
 }
 
-export function useLiveFeed(matchId: string): FeedState {
+export function useLiveFeed(matchId: string): FeedState & { chat: ReturnType<typeof useChatHistory> } {
+  const chat = useChatHistory(matchId);
+  const { receiveMessage, recover } = chat;
   const [feed, setFeed] = useState<FeedState>(emptyFeed);
   const lastAppliedSeqRef = useRef(0);
   const ballsRef = useRef<Ball[]>([]);
+  const scoreRef = useRef<InningsScore>(calculateInningsScore([]));
 
   useEffect(() => {
     const apiBaseUrl = process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "");
     const controller = new AbortController();
     const pendingEvents = new Map<number, Ball>();
+    const pendingCommentary = new Map<string, string>();
     let socket: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let commentaryRetry: ReturnType<typeof setTimeout> | undefined;
+    let bootstrapRetry: ReturnType<typeof setTimeout> | undefined;
+    let bootstrapAttempts = 0;
     let reconnectAttempt = 0;
     let cancelled = false;
     let catchupPromise: Promise<void> | null = null;
@@ -142,12 +196,33 @@ export function useLiveFeed(matchId: string): FeedState {
 
     lastAppliedSeqRef.current = 0;
     ballsRef.current = [];
+    scoreRef.current = calculateInningsScore([]);
     setFeed(emptyFeed());
 
     if (!apiBaseUrl) {
       setFeed({ ...emptyFeed(), status: "error", error: "The API address is not configured." });
       return () => controller.abort();
     }
+
+    const applyCommentary = (ballId: string, seq: number, text: string) => {
+      const index = ballsRef.current.findIndex((ball) => ball.seq === seq && ball.id === ballId);
+      const ball = ballsRef.current[index];
+      if (!ball || ball.id !== ballId) {
+        if (seq > lastAppliedSeqRef.current) {
+          pendingCommentary.set(ballId, text);
+          if (pendingCommentary.size > 1_000) {
+            const oldest = pendingCommentary.keys().next().value;
+            if (oldest) pendingCommentary.delete(oldest);
+          }
+        }
+        return;
+      }
+      if (ball.commentary === text && ball.commentarySource === "ai") return;
+      const updated = [...ballsRef.current];
+      updated[index] = { ...ball, commentary: text, commentarySource: "ai" };
+      ballsRef.current = updated;
+      setFeed((current) => ({ ...current, balls: updated }));
+    };
 
     const commitContiguousEvents = (events: readonly Ball[]) => {
       for (const ball of events) {
@@ -157,21 +232,39 @@ export function useLiveFeed(matchId: string): FeedState {
       }
 
       let changed = false;
+      let overChanged = false;
+      const appended: Ball[] = [];
       while (pendingEvents.has(lastAppliedSeqRef.current + 1)) {
         const nextSeq = lastAppliedSeqRef.current + 1;
         const nextBall = pendingEvents.get(nextSeq);
         if (!nextBall) break;
         pendingEvents.delete(nextSeq);
-        ballsRef.current = [...ballsRef.current, nextBall];
+        const previousBall = appended.at(-1) ?? ballsRef.current.at(-1);
+        if (
+          !previousBall ||
+          previousBall.innings !== nextBall.innings ||
+          previousBall.overNumber !== nextBall.overNumber
+        ) {
+          overChanged = true;
+        }
+        const pendingText = pendingCommentary.get(nextBall.id);
+        const commentary = pendingText ?? nextBall.commentary;
+        pendingCommentary.delete(nextBall.id);
+        appended.push({ ...nextBall, commentary, commentarySource: pendingText ? "ai" : nextBall.commentarySource });
+        scoreRef.current = addDeliveryToScore(scoreRef.current, nextBall);
         lastAppliedSeqRef.current = nextSeq;
         changed = true;
       }
 
       if (changed) {
+        // Keep a bounded display window while the cursor and score retain full progress.
+        ballsRef.current = [...ballsRef.current, ...appended].slice(-120);
         setFeed((current) => ({
           ...current,
           balls: ballsRef.current,
+          score: scoreRef.current,
           lastAppliedSeq: lastAppliedSeqRef.current,
+          predictionUpdateVersion: current.predictionUpdateVersion + Number(overChanged),
         }));
       }
     };
@@ -179,7 +272,7 @@ export function useLiveFeed(matchId: string): FeedState {
     const fetchHistory = async (since: number): Promise<HistoryPage> => {
       const response = await fetch(
         `${apiBaseUrl}/api/matches/${encodeURIComponent(matchId)}/balls?since=${since}&limit=1000`,
-        { signal: controller.signal },
+        { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), cache: "no-store" },
       );
 
       if (!response.ok) {
@@ -187,6 +280,27 @@ export function useLiveFeed(matchId: string): FeedState {
       }
 
       return parseHistoryPage(await response.json());
+    };
+
+    const recoverCommentary = async () => {
+      if (commentaryRetry) clearTimeout(commentaryRetry);
+      try {
+        const since = Math.max(0, lastAppliedSeqRef.current - 12);
+        const response = await fetch(
+          `${apiBaseUrl}/api/matches/${encodeURIComponent(matchId)}/balls?since=${since}&limit=12`,
+          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]), cache: "no-store" },
+        );
+        if (!response.ok) throw new Error("Commentary recovery failed.");
+        const page = parseHistoryPage(await response.json());
+        if (cancelled) return;
+        for (const ball of page.balls) {
+          if (ball.matchId === matchId && ball.commentary && ball.commentarySource === "ai") {
+            applyCommentary(ball.id, ball.seq, ball.commentary);
+          }
+        }
+      } catch {
+        if (!cancelled) commentaryRetry = setTimeout(() => void recoverCommentary(), 5_000);
+      }
     };
 
     const recoverGap = async (): Promise<void> => {
@@ -265,7 +379,17 @@ export function useLiveFeed(matchId: string): FeedState {
       activeSocket.onopen = () => {
         if (socket !== activeSocket) return;
         reconnectAttempt = 0;
-        setFeed((current) => ({ ...current, status: "live", error: null }));
+        // Recover chat after the socket subscription is established.
+        void recover();
+        void recoverCommentary();
+        // Every successful connection prompts consumers to refresh HTTP state,
+        // recovering leaderboard changes that happened while this client slept.
+        setFeed((current) => ({
+          ...current,
+          status: "live",
+          error: null,
+          predictionUpdateVersion: current.predictionUpdateVersion + 1,
+        }));
       };
 
       activeSocket.onmessage = (messageEvent) => {
@@ -277,6 +401,38 @@ export function useLiveFeed(matchId: string): FeedState {
           activeSocket.close(4000, "Invalid JSON event");
           return;
         }
+
+        if (isRecord(parsed) && parsed.type === "chat_message") {
+          if (parsed.matchId === matchId && isChatMessage(parsed.message, matchId)) {
+            receiveMessage(parsed.message);
+          }
+          return;
+        }
+
+        if (isRecord(parsed) && parsed.type === "commentary_ready") {
+          if (parsed.matchId === matchId && typeof parsed.ballId === "string" &&
+            Number.isSafeInteger(parsed.seq) && (parsed.seq as number) > 0 &&
+            typeof parsed.text === "string" && parsed.text.length > 0 && parsed.text.length <= 500) {
+            applyCommentary(parsed.ballId, parsed.seq as number, parsed.text);
+          }
+          return;
+        }
+
+        if (isRecord(parsed) && parsed.type === "prediction_scored") {
+          const event = parsePredictionScoredEvent(parsed, matchId);
+          setFeed((current) => ({
+            ...current,
+            predictionUpdateVersion: current.predictionUpdateVersion + 1,
+            lastPredictionScored: event
+              ? { innings: event.innings, over: event.over }
+              : current.lastPredictionScored,
+          }));
+          return;
+        }
+
+        // Leave room for other non-ball event types without disturbing the
+        // ball sequence stream. Invalid ball envelopes still force reconnect.
+        if (isRecord(parsed) && parsed.type !== "ball") return;
 
         const envelope = parseBallEnvelope(parsed, matchId);
         if (!envelope) {
@@ -317,19 +473,28 @@ export function useLiveFeed(matchId: string): FeedState {
       bootstrapInProgress = true;
 
       try {
-        let cursor = 0;
-        while (!cancelled) {
-          const page = await fetchHistory(cursor);
-          commitContiguousEvents(page.balls);
-          if (page.nextSince === null) break;
-          if (page.nextSince <= cursor) {
-            throw new Error("Ball history pagination did not advance.");
-          }
-          cursor = page.nextSince;
+        const snapshot = await getPublicJson(`${apiBaseUrl}/api/matches/${encodeURIComponent(matchId)}/snapshot`,
+          3_000, controller.signal, bootstrapAttempts > 0);
+        if (!isRecord(snapshot) || !Array.isArray(snapshot.balls) || !snapshot.balls.every(isBall) ||
+          !Number.isSafeInteger(snapshot.lastSeq) || !isRecord(snapshot.score) ||
+          !["innings", "runs", "wickets", "legalBalls", "currentOverNumber", "currentOverDeliveries"]
+            .every((key) => Number.isSafeInteger((snapshot.score as Record<string, unknown>)[key])) ||
+          typeof snapshot.score.overs !== "string" ||
+          !(snapshot.score.runRate === null || typeof snapshot.score.runRate === "number") ||
+          snapshot.balls.some((ball) => ball.matchId !== matchId) ||
+          (snapshot.balls.at(-1)?.seq ?? 0) !== snapshot.lastSeq) {
+          throw new Error("The API returned an invalid match snapshot.");
         }
+        if (cancelled) return;
+        ballsRef.current = snapshot.balls;
+        lastAppliedSeqRef.current = snapshot.lastSeq as number;
+        scoreRef.current = snapshot.score as InningsScore;
+        setFeed((current) => ({ ...current, hasSnapshot: true, balls: ballsRef.current, score: scoreRef.current,
+          lastAppliedSeq: lastAppliedSeqRef.current }));
 
         if (!cancelled) {
           bootstrapComplete = true;
+          bootstrapAttempts = 0;
           connect(false);
         }
       } catch (error) {
@@ -343,6 +508,10 @@ export function useLiveFeed(matchId: string): FeedState {
               : "Could not load ball history."
             : null,
         }));
+        if (navigator.onLine) {
+          const delay = Math.min(1000 * 2 ** bootstrapAttempts++, 15000);
+          bootstrapRetry = setTimeout(() => { bootstrapRetry = undefined; void bootstrap(); }, delay);
+        }
       } finally {
         bootstrapInProgress = false;
       }
@@ -351,6 +520,9 @@ export function useLiveFeed(matchId: string): FeedState {
     const handleOffline = () => {
       if (cancelled) return;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (bootstrapRetry) clearTimeout(bootstrapRetry);
+      bootstrapRetry = undefined;
+      if (commentaryRetry) clearTimeout(commentaryRetry);
       reconnectTimer = undefined;
       setFeed((current) => ({ ...current, status: "offline", error: null }));
 
@@ -363,6 +535,8 @@ export function useLiveFeed(matchId: string): FeedState {
       if (cancelled) return;
 
       if (!bootstrapComplete) {
+        if (bootstrapRetry) clearTimeout(bootstrapRetry);
+        bootstrapRetry = undefined;
         void bootstrap();
         return;
       }
@@ -388,9 +562,11 @@ export function useLiveFeed(matchId: string): FeedState {
       window.removeEventListener("online", handleOnline);
       controller.abort();
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (commentaryRetry) clearTimeout(commentaryRetry);
+      if (bootstrapRetry) clearTimeout(bootstrapRetry);
       socket?.close(1000, "Match view closed");
     };
-  }, [matchId]);
+  }, [matchId, receiveMessage, recover]);
 
-  return feed;
+  return { ...feed, chat };
 }

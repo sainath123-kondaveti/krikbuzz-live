@@ -11,6 +11,21 @@ export type InningsScore = {
   currentOverDeliveries: number;
 };
 
+export function addDeliveryToScore(score: InningsScore, ball: Ball): InningsScore {
+  const sameInnings = score.innings === ball.innings;
+  const runs = (sameInnings ? score.runs : 0) + ball.totalRuns;
+  const wickets = (sameInnings ? score.wickets : 0) + Number(ball.isWicket);
+  const legalBalls = (sameInnings ? score.legalBalls : 0) + Number(ball.isLegal);
+  return {
+    innings: ball.innings, runs, wickets, legalBalls,
+    overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
+    runRate: legalBalls === 0 ? null : Number(((runs * 6) / legalBalls).toFixed(2)),
+    currentOverNumber: ball.overNumber,
+    currentOverDeliveries: (sameInnings && score.currentOverNumber === ball.overNumber
+      ? score.currentOverDeliveries : 0) + 1,
+  };
+}
+
 /** Applies cricket scoring semantics to the delivered event history. */
 export function calculateInningsScore(deliveries: readonly Ball[]): InningsScore {
   const lastDelivery = deliveries.at(-1);
