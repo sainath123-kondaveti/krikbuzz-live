@@ -1,0 +1,30 @@
+# Copy to render.yaml only after selecting a paid, always-running service plan.
+# Configure the secret values in the hosting dashboard before deployment.
+services:
+  - type: web
+    name: krikbuzz-api
+    runtime: node
+    plan: 0.5c-512mb
+    buildCommand: corepack pnpm install --frozen-lockfile && corepack pnpm --filter @krikbuzz/api build
+    preDeployCommand: corepack pnpm --filter @krikbuzz/api db:migrate && corepack pnpm --filter @krikbuzz/api db:seed
+    startCommand: corepack pnpm --filter @krikbuzz/api start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: WEB_ORIGINS
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: AI_PROVIDER
+        value: openai
+      - key: AI_MODEL
+        value: gpt-4.1-mini

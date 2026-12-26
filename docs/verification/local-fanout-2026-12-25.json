@@ -1,0 +1,12 @@
+{
+  "environment": "local API at 127.0.0.1:4000",
+  "clients": 50,
+  "measuredSequences": [8910, 8914],
+  "deliveries": 250,
+  "createdAtToReceiptMs": { "p50": 17, "p95": 23, "max": 24 },
+  "arrivalSpreadMs": { "p95": 15, "max": 15 },
+  "latencyNote": "Database creation timestamp to receipt; clocks must be synchronized. This is a local measurement.",
+  "reconnectClients": 5,
+  "errors": [],
+  "command": "API_URL=http://127.0.0.1:4000 node scripts/check-fanout.mjs"
+}
