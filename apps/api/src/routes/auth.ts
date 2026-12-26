@@ -7,6 +7,9 @@ import { users } from "../db/schema.js";
 import { getAuthenticatedUser } from "../auth/require-user.js";
 
 const authRoutes: FastifyPluginAsync = async (app) => {
+  app.addHook("onRequest", async (_request, reply) => {
+    reply.header("Cache-Control", "no-store");
+  });
   app.post("/signup", async (request, reply) => {
     const result = signupBodySchema.safeParse(request.body);
 

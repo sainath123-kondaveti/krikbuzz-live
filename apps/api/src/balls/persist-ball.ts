@@ -1,8 +1,17 @@
-import { desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, gt, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/client.js";
-import { balls, matches } from "../db/schema.js";
+import { ballCommentary, balls, matches, predictions, pushSubscriptions, wicketPushJobs } from "../db/schema.js";
+import { getPushConfig } from "../push/config.js";
+import { bucketRuns, scorePrediction, summarizeOver } from "../predictions/rules.js";
 import type { Ball, NewBallInput } from "./types.js";
+import { deliveryDetailSchema } from "./delivery-detail.js";
+import { fallbackCommentary } from "../commentary/fallback.js";
+
+export type PersistedBallResult = {
+  ball: Ball;
+  predictionScored: { innings: number; over: number } | null;
+};
 
 const newBallInputSchema = z
   .object({
@@ -18,8 +27,12 @@ const newBallInputSchema = z
     isLegal: z.boolean(),
     isWicket: z.boolean(),
     dismissedBatter: z.string().trim().min(1).max(120).nullable(),
+    deliveryDetail: deliveryDetailSchema.nullable().optional(),
   })
   .superRefine((ball, context) => {
+    if (ball.deliveryDetail && (ball.deliveryDetail.dismissal !== null) !== ball.isWicket) {
+      context.addIssue({ code: "custom", message: "Dismissal detail must match wicket status", path: ["deliveryDetail"] });
+    }
     if (ball.totalRuns !== ball.batterRuns + ball.extras) {
       context.addIssue({
         code: "custom",
@@ -85,7 +98,7 @@ const newBallInputSchema = z
 export async function persistBall(
   matchId: string,
   input: NewBallInput,
-): Promise<Ball | null> {
+): Promise<PersistedBallResult | null> {
   const validatedInput = newBallInputSchema.parse(input);
 
   return db.transaction(async (transaction) => {
@@ -117,14 +130,83 @@ export async function persistBall(
       })
       .returning();
 
+    // The job commits with the ball, so a restart cannot lose it.
+    const commentary = fallbackCommentary({ ...savedBall, extraType: savedBall.extraType as Ball["extraType"] | null });
+    await transaction.insert(ballCommentary).values({ ballId: savedBall.id, text: commentary, source: "fallback" });
+    // Queue notifications atomically with the wicket. Network delivery runs
+    // outside this transaction and never delays the ball broadcast.
+    if (savedBall.isWicket && getPushConfig()) {
+      await transaction.execute(sql`insert into ${wicketPushJobs} (ball_id, subscription_id)
+        select ${savedBall.id}::uuid, ${pushSubscriptions.id} from ${pushSubscriptions}
+        where ${pushSubscriptions.matchId} = ${matchId} for key share on conflict do nothing`);
+    }
+
     await transaction
       .update(matches)
       .set({ status: "live", updatedAt: new Date() })
       .where(eq(matches.id, matchId));
 
+    // Count legal deliveries separately from delivery rows, and include all
+    // runs (including extras) when deciding whether this over has completed.
+    const inningsHistory = await transaction
+      .select({
+        innings: balls.innings,
+        overNumber: balls.overNumber,
+        isLegal: balls.isLegal,
+        isWicket: balls.isWicket,
+        totalRuns: balls.totalRuns,
+      })
+      .from(balls)
+      .where(and(eq(balls.matchId, matchId), eq(balls.innings, savedBall.innings)))
+      .orderBy(asc(balls.seq));
+
+    const overResult = summarizeOver(inningsHistory, {
+      innings: savedBall.innings,
+      over: savedBall.overNumber,
+    });
+
+    let predictionScored: PersistedBallResult["predictionScored"] = null;
+    if (overResult.isComplete) {
+      const actualBucket = bucketRuns(overResult.totalRuns);
+      const scoredAt = new Date();
+      // Score the entire over in one update so a large audience does not
+      // require one database round trip per fan while holding the match lock.
+      const points = sql<number>`case
+        when ${predictions.bucket}::text = '0-5' then ${scorePrediction("0-5", actualBucket)}::int
+        when ${predictions.bucket}::text = '6-10' then ${scorePrediction("6-10", actualBucket)}::int
+        else ${scorePrediction("11+", actualBucket)}::int end`;
+      const scored = await transaction.update(predictions).set({
+        actualRuns: overResult.totalRuns, actualBucket, points, status: "scored", scoredAt,
+      }).where(and(
+        eq(predictions.matchId, matchId), eq(predictions.innings, savedBall.innings),
+        eq(predictions.overNumber, savedBall.overNumber), eq(predictions.status, "pending"),
+      )).returning({ id: predictions.id });
+
+      // An all-out can cancel the next over after fans have picked it.
+      // Resolve those picks without awarding points or including them in ranks.
+      const voided = overResult.wickets >= 10
+        ? await transaction.update(predictions).set({ status: "void", points: 0, scoredAt }).where(and(
+          eq(predictions.matchId, matchId), eq(predictions.innings, savedBall.innings),
+          gt(predictions.overNumber, savedBall.overNumber), eq(predictions.status, "pending"),
+        )).returning({ id: predictions.id })
+        : [];
+
+      if (scored.length > 0 || voided.length > 0) {
+        predictionScored = {
+          innings: savedBall.innings,
+          over: savedBall.overNumber,
+        };
+      }
+    }
+
     return {
-      ...savedBall,
-      extraType: savedBall.extraType as Ball["extraType"],
+      ball: {
+        ...savedBall,
+        extraType: savedBall.extraType as Ball["extraType"],
+        commentary,
+        commentarySource: "fallback",
+      },
+      predictionScored,
     };
   });
 }

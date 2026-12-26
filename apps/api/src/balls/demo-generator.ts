@@ -1,4 +1,6 @@
 import type { Ball, NewBallInput } from "./types.js";
+import { demoTeams, getDemoPlayers } from "./ipl-teams.js";
+import { simulateDeliveryDetail } from "./delivery-detail.js";
 
 export type DemoGeneratorState = {
   innings: number;
@@ -6,6 +8,8 @@ export type DemoGeneratorState = {
   legalBallsInOver: number;
   deliveriesInOver: number;
   wicketsInInnings: number;
+  strikerIndex: number;
+  nonStrikerIndex: number;
 };
 
 export type GeneratedDemoDelivery = {
@@ -19,6 +23,8 @@ export const initialDemoGeneratorState: DemoGeneratorState = {
   legalBallsInOver: 0,
   deliveriesInOver: 0,
   wicketsInInnings: 0,
+  strikerIndex: 0,
+  nonStrikerIndex: 1,
 };
 
 /** A small deterministic PRNG for repeatable local simulator runs. */
@@ -42,6 +48,7 @@ function advanceState(
   state: DemoGeneratorState,
   isLegal: boolean,
   isWicket: boolean,
+  runningRuns: number,
 ): DemoGeneratorState {
   const legalBallsInOver = state.legalBallsInOver + Number(isLegal);
   const wicketsInInnings = state.wicketsInInnings + Number(isWicket);
@@ -55,7 +62,16 @@ function advanceState(
       legalBallsInOver: 0,
       deliveriesInOver: 0,
       wicketsInInnings: 0,
+      strikerIndex: 0,
+      nonStrikerIndex: 1,
     };
+  }
+
+  let strikerIndex = isWicket ? wicketsInInnings + 1 : state.strikerIndex;
+  let nonStrikerIndex = state.nonStrikerIndex;
+  // Odd runs and the end of an over each change the striker.
+  if ((!isWicket && runningRuns % 2 === 1) !== overComplete) {
+    [strikerIndex, nonStrikerIndex] = [nonStrikerIndex, strikerIndex];
   }
 
   if (overComplete) {
@@ -65,6 +81,8 @@ function advanceState(
       legalBallsInOver: 0,
       deliveriesInOver: 0,
       wicketsInInnings,
+      strikerIndex,
+      nonStrikerIndex,
     };
   }
 
@@ -74,19 +92,35 @@ function advanceState(
     legalBallsInOver,
     deliveriesInOver,
     wicketsInInnings,
+    strikerIndex,
+    nonStrikerIndex,
   };
+}
+
+type RestoreBall = Pick<Ball, "seq" | "innings" | "overNumber" | "ballInOver" | "isLegal" | "isWicket" | "batter" | "batterRuns" | "extras"> & { extraType: string | null };
+
+function getRunningRuns(ball: Pick<RestoreBall, "batterRuns" | "extras" | "extraType">) {
+  return ball.batterRuns + ball.extras - Number(ball.extraType === "wide" || ball.extraType === "no_ball");
 }
 
 /** Rebuilds generator counters from persisted history after an API restart. */
 export function restoreDemoGeneratorState(
-  history: readonly Pick<Ball, "seq" | "innings" | "overNumber" | "ballInOver" | "isLegal" | "isWicket">[],
+  history: readonly RestoreBall[],
 ): DemoGeneratorState {
   const orderedHistory = [...history].sort((left, right) => left.seq - right.seq);
-  let state = { ...initialDemoGeneratorState };
+  return restoreDemoGeneratorPage(orderedHistory, initialDemoGeneratorState, 0);
+}
 
-  for (const [index, ball] of orderedHistory.entries()) {
-    if (ball.seq !== index + 1) {
-      throw new Error(`Stored demo ball history is missing sequence ${index + 1}`);
+export function restoreDemoGeneratorPage(
+  history: readonly RestoreBall[],
+  initial: DemoGeneratorState,
+  previousSeq: number,
+): DemoGeneratorState {
+  let state = { ...initial };
+
+  for (const ball of history) {
+    if (ball.seq !== previousSeq + 1) {
+      throw new Error(`Stored demo ball history is missing sequence ${previousSeq + 1}`);
     }
 
     if (
@@ -97,7 +131,19 @@ export function restoreDemoGeneratorState(
       throw new Error(`Stored demo ball sequence ${ball.seq} has inconsistent over positions`);
     }
 
-    state = advanceState(state, ball.isLegal, ball.isWicket);
+    // Older demo deliveries did not rotate strike. Reconcile the recorded
+    // striker before advancing so existing history can still be restored.
+    const lineup = (state.innings % 2 === 1 ? demoTeams.csk : demoTeams.rcb).batters as readonly string[];
+    const recordedIndex = lineup.indexOf(ball.batter);
+    if (recordedIndex >= 0 && recordedIndex !== state.strikerIndex) {
+      if (recordedIndex === state.nonStrikerIndex) {
+        [state.strikerIndex, state.nonStrikerIndex] = [state.nonStrikerIndex, state.strikerIndex];
+      } else {
+        state.strikerIndex = recordedIndex;
+      }
+    }
+    state = advanceState(state, ball.isLegal, ball.isWicket, getRunningRuns(ball));
+    previousSeq = ball.seq;
   }
 
   return state;
@@ -113,8 +159,11 @@ export function createNextDemoDelivery(
   random: () => number = Math.random,
 ): GeneratedDemoDelivery {
   const roll = Math.floor(random() * 100);
-  const currentBatter = `Demo Batter ${state.wicketsInInnings + 1}`;
-  const currentBowler = `Demo Bowler ${((Math.floor((state.overNumber - 1) / 4)) % 5) + 1}`;
+  const { bowler: currentBowler } = getDemoPlayers(
+    state.innings, state.wicketsInInnings, state.overNumber,
+  );
+  const lineup = state.innings % 2 === 1 ? demoTeams.csk : demoTeams.rcb;
+  const currentBatter = lineup.batters[state.strikerIndex];
 
   let batterRuns = 0;
   let extras = 0;
@@ -160,7 +209,8 @@ export function createNextDemoDelivery(
     isLegal,
     isWicket,
     dismissedBatter: isWicket ? currentBatter : null,
+    deliveryDetail: extraType ? null : simulateDeliveryDetail(batterRuns, isWicket, random),
   };
 
-  return { delivery, nextState: advanceState(state, isLegal, isWicket) };
+  return { delivery, nextState: advanceState(state, isLegal, isWicket, getRunningRuns(delivery)) };
 }

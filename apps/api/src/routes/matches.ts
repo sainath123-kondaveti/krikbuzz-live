@@ -3,10 +3,10 @@ import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { getAuthenticatedUser } from "../auth/require-user.js";
 import type { DemoSimulator } from "../balls/demo-simulator.js";
-import { calculateInningsScore } from "../balls/scoring.js";
-import type { Ball } from "../balls/types.js";
+import { getMatchSnapshot } from "../balls/snapshot.js";
+import { getScorecard } from "../balls/scorecard.js";
 import { db } from "../db/client.js";
-import { balls, matches } from "../db/schema.js";
+import { ballCommentary, balls, matches } from "../db/schema.js";
 
 const matchParamsSchema = z.object({
   id: z.string().trim().min(1).max(100),
@@ -28,6 +28,20 @@ type MatchRouteOptions = {
 };
 
 const matchesRoutes: FastifyPluginAsync<MatchRouteOptions> = async (app, options) => {
+  app.get<{ Params: { id: string } }>("/matches/:id/scorecard", async (request, reply) => {
+    const params = matchParamsSchema.safeParse(request.params);
+    if (!params.success) return reply.code(400).send({ error: "Invalid match ID." });
+    const scorecard = await getScorecard(params.data.id);
+    if (!scorecard) return reply.code(404).send({ error: "Match not found." });
+    return reply.header("Cache-Control", "no-store").send(scorecard);
+  });
+  app.get<{ Params: { id: string } }>("/matches/:id/snapshot", async (request, reply) => {
+    const params = matchParamsSchema.safeParse(request.params);
+    if (!params.success) return reply.code(400).send({ error: "Invalid match ID." });
+    const snapshot = await getMatchSnapshot(params.data.id);
+    if (!snapshot) return reply.code(404).send({ error: "Match not found." });
+    return reply.header("Cache-Control", "no-store").send(snapshot);
+  });
   app.get("/matches", async () => {
     return db
       .select({
@@ -60,9 +74,9 @@ const matchesRoutes: FastifyPluginAsync<MatchRouteOptions> = async (app, options
     }
 
     const since = query.data.since ?? 0;
-    const limit = query.data.limit ?? 500;
+    const limit = query.data.limit;
 
-    if (limit < 1 || limit > 1_000) {
+    if (limit !== undefined && (limit < 1 || limit > 1_000)) {
       return reply.code(400).send({ error: "limit must be between 1 and 1000." });
     }
 
@@ -76,19 +90,21 @@ const matchesRoutes: FastifyPluginAsync<MatchRouteOptions> = async (app, options
       return reply.code(404).send({ error: "Match not found." });
     }
 
-    const rows = await db
-      .select()
+    const historyQuery = db
+      .select({ ball: balls, commentary: ballCommentary.text, commentarySource: ballCommentary.source })
       .from(balls)
+      .leftJoin(ballCommentary, eq(ballCommentary.ballId, balls.id))
       .where(and(eq(balls.matchId, params.data.id), gt(balls.seq, since)))
-      .orderBy(asc(balls.seq))
-      .limit(limit + 1);
+      .orderBy(asc(balls.seq));
 
-    const hasMore = rows.length > limit;
+    // The contract returns all missed balls unless the caller opts into paging.
+    const rows = await (limit === undefined ? historyQuery : historyQuery.limit(limit + 1));
+    const hasMore = limit !== undefined && rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
 
     return reply.code(200).send({
-      balls: page,
-      nextSince: hasMore ? (page.at(-1)?.seq ?? null) : null,
+      balls: page.map(({ ball, commentary, commentarySource }) => ({ ...ball, commentary, commentarySource })),
+      nextSince: hasMore ? (page.at(-1)?.ball.seq ?? null) : null,
     });
   });
 
@@ -99,27 +115,11 @@ const matchesRoutes: FastifyPluginAsync<MatchRouteOptions> = async (app, options
       return reply.code(400).send({ error: "Invalid match ID." });
     }
 
-    const [match] = await db
-      .select({ id: matches.id })
-      .from(matches)
-      .where(eq(matches.id, params.data.id))
-      .limit(1);
-
-    if (!match) {
+    const snapshot = await getMatchSnapshot(params.data.id);
+    if (!snapshot) {
       return reply.code(404).send({ error: "Match not found." });
     }
-
-    const rows = await db
-      .select()
-      .from(balls)
-      .where(eq(balls.matchId, params.data.id))
-      .orderBy(asc(balls.seq));
-
-    const history = rows.map(
-      (row): Ball => ({ ...row, extraType: row.extraType as Ball["extraType"] }),
-    );
-
-    return reply.code(200).send({ score: calculateInningsScore(history) });
+    return reply.code(200).send({ score: snapshot.score });
   });
 
   app.post<{ Params: { id: string } }>("/matches/:id/simulate", async (request, reply) => {

@@ -1,12 +1,13 @@
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, gt } from "drizzle-orm";
 import type { FastifyBaseLogger } from "fastify";
 import { db } from "../db/client.js";
 import { balls, matches } from "../db/schema.js";
-import { publishBall } from "./event-hub.js";
+import { publishBall, publishPredictionScored } from "./event-hub.js";
 import { persistBall } from "./persist-ball.js";
 import {
   createNextDemoDelivery,
-  restoreDemoGeneratorState,
+  restoreDemoGeneratorPage,
+  initialDemoGeneratorState,
   type DemoGeneratorState,
 } from "./demo-generator.js";
 import type { Ball } from "./types.js";
@@ -16,7 +17,7 @@ const TICK_INTERVAL_MS = 2_500;
 
 export type DemoSimulator = {
   start: () => void;
-  stop: () => void;
+  stop: () => Promise<void>;
   simulateOnce: (matchId: string) => Promise<Ball | null>;
 };
 
@@ -37,22 +38,21 @@ export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
       return null;
     }
 
-    const history = await db
-      .select({
-        seq: balls.seq,
-        innings: balls.innings,
-        overNumber: balls.overNumber,
-        ballInOver: balls.ballInOver,
-        isLegal: balls.isLegal,
-        isWicket: balls.isWicket,
-      })
-      .from(balls)
-      .where(eq(balls.matchId, matchId))
-      .orderBy(asc(balls.seq));
-
-    const restoredState = restoreDemoGeneratorState(history);
+    let restoredState = { ...initialDemoGeneratorState };
+    let lastSeq = 0;
+    for (;;) {
+      const page = await db.select({ seq: balls.seq, innings: balls.innings,
+        overNumber: balls.overNumber, ballInOver: balls.ballInOver,
+        isLegal: balls.isLegal, isWicket: balls.isWicket,
+        batter: balls.batter, batterRuns: balls.batterRuns, extras: balls.extras, extraType: balls.extraType,
+      }).from(balls).where(and(eq(balls.matchId, matchId), gt(balls.seq, lastSeq)))
+        .orderBy(asc(balls.seq)).limit(1000);
+      restoredState = restoreDemoGeneratorPage(page, restoredState, lastSeq);
+      lastSeq = page.at(-1)?.seq ?? lastSeq;
+      if (page.length < 1000) break;
+    }
     logger.info(
-      { matchId, lastSeq: history.at(-1)?.seq ?? 0 },
+      { matchId, lastSeq },
       "Demo simulator state restored",
     );
     return restoredState;
@@ -68,17 +68,26 @@ export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
     }
 
     const generated = createNextDemoDelivery(state);
-    const savedBall = await persistBall(matchId, generated.delivery);
+    const result = await persistBall(matchId, generated.delivery);
 
-    if (!savedBall) {
+    if (!result) {
       states.delete(matchId);
       return null;
     }
+
+    const savedBall = result.ball;
 
     // Advance counters only after persistence succeeds. Failed writes leave the
     // generator at the same delivery position for its next attempt.
     states.set(matchId, generated.nextState);
     publishBall(savedBall);
+    if (result.predictionScored) {
+      publishPredictionScored({
+        type: "prediction_scored",
+        matchId,
+        ...result.predictionScored,
+      });
+    }
     logger.info(
       { matchId: savedBall.matchId, seq: savedBall.seq, totalRuns: savedBall.totalRuns },
       "Demo ball persisted",
@@ -118,9 +127,10 @@ export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
       stopped = false;
       void runTick();
     },
-    stop() {
+    async stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
+      await operation;
     },
     simulateOnce,
   };

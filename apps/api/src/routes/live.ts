@@ -1,10 +1,13 @@
 import { and, asc, desc, eq, gt, lte } from "drizzle-orm";
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { subscribeToMatch } from "../balls/event-hub.js";
+import {
+  subscribeToMatch,
+  type MatchEvent,
+} from "../balls/event-hub.js";
 import type { Ball } from "../balls/types.js";
 import { db } from "../db/client.js";
-import { balls, matches } from "../db/schema.js";
+import { ballCommentary, balls, matches } from "../db/schema.js";
 
 const querySchema = z.object({
   matchId: z.string().trim().min(1).max(100),
@@ -27,7 +30,7 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
     let replaying = true;
     let lastSentSeq = 0;
     let unsubscribe = () => {};
-    const bufferedEvents: Ball[] = [];
+    const bufferedEvents: MatchEvent[] = [];
 
     const cleanup = () => {
       if (!active) return;
@@ -79,8 +82,38 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
       }
     };
 
-    unsubscribe = subscribeToMatch(matchId, (ball) => {
-      if (!active || ball.seq <= lastSentSeq) return;
+    const sendNonBallEvent = (event: Exclude<MatchEvent, { type: "ball" }>): void => {
+      if (!active) return;
+
+      if (socket.readyState !== socket.OPEN || socket.bufferedAmount > MAX_SOCKET_BUFFER_BYTES) {
+        socket.close(1013, "Slow consumer; reconnect to refresh");
+        cleanup();
+        return;
+      }
+
+      try {
+        socket.send(JSON.stringify(event), (error) => {
+          if (error) {
+            socket.terminate();
+            cleanup();
+          }
+        });
+      } catch {
+        socket.terminate();
+        cleanup();
+      }
+    };
+
+    const sendEvent = (event: MatchEvent): void => {
+      if (event.type === "ball") {
+        sendBall(event.ball);
+      } else {
+        sendNonBallEvent(event);
+      }
+    };
+
+    unsubscribe = subscribeToMatch(matchId, (event) => {
+      if (!active) return;
 
       if (replaying) {
         if (bufferedEvents.length >= MAX_BUFFERED_EVENTS) {
@@ -88,11 +121,11 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
           cleanup();
           return;
         }
-        bufferedEvents.push(ball);
+        bufferedEvents.push(event);
         return;
       }
 
-      sendBall(ball);
+      sendEvent(event);
     });
 
     const replay = async (): Promise<void> => {
@@ -119,8 +152,9 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
 
       while (active && cursor < highWaterSeq) {
         const rows = await db
-          .select()
+          .select({ ball: balls, commentary: ballCommentary.text, commentarySource: ballCommentary.source })
           .from(balls)
+          .leftJoin(ballCommentary, eq(ballCommentary.ballId, balls.id))
           .where(
             and(
               eq(balls.matchId, matchId),
@@ -133,20 +167,20 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
 
         if (rows.length === 0) break;
 
-        for (const row of rows) {
-          sendBall({ ...row, extraType: row.extraType as Ball["extraType"] });
-          cursor = row.seq;
+        for (const { ball, commentary, commentarySource } of rows) {
+          sendBall({ ...ball, extraType: ball.extraType as Ball["extraType"], commentary,
+            commentarySource: commentarySource as Ball["commentarySource"] });
+          cursor = ball.seq;
           if (!active) return;
         }
 
         if (rows.length < REPLAY_PAGE_SIZE) break;
       }
 
-      // A live event can also be present in persisted replay. Sorting and the
-      // lastSentSeq check merge both sources without duplicates or reordering.
-      bufferedEvents.sort((left, right) => left.seq - right.seq);
-      for (const ball of bufferedEvents) {
-        sendBall(ball);
+      // Balls can also appear in persisted replay; sendBall deduplicates them
+      // by sequence. Non-ball events are sent in their published order.
+      for (const event of bufferedEvents) {
+        sendEvent(event);
         if (!active) return;
       }
       bufferedEvents.length = 0;

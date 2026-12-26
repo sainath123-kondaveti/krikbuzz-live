@@ -11,6 +11,17 @@ export type InningsScore = {
   currentOverDeliveries: number;
 };
 
+export function formatInningsScore(input: {
+  innings: number; runs: number; wickets: number; legalBalls: number;
+  currentOverNumber: number; currentOverDeliveries: number;
+}): InningsScore {
+  return {
+    ...input,
+    overs: `${Math.floor(input.legalBalls / 6)}.${input.legalBalls % 6}`,
+    runRate: input.legalBalls === 0 ? null : Number(((input.runs * 6) / input.legalBalls).toFixed(2)),
+  };
+}
+
 /** Calculates the current innings from persisted delivery events. */
 export function calculateInningsScore(deliveries: readonly Ball[]): InningsScore {
   const lastDelivery = deliveries.at(-1);
@@ -30,14 +41,12 @@ export function calculateInningsScore(deliveries: readonly Ball[]): InningsScore
     (ball) => ball.overNumber === currentOverNumber,
   ).length;
 
-  return {
+  return formatInningsScore({
     innings,
     runs,
     wickets,
     legalBalls,
-    overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-    runRate: legalBalls === 0 ? null : Number(((runs * 6) / legalBalls).toFixed(2)),
     currentOverNumber,
     currentOverDeliveries,
-  };
+  });
 }

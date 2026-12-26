@@ -1,3 +1,5 @@
+import type { DeliveryDetail } from "./delivery-detail.js";
+
 /** Extra runs that are recorded separately from the batter's runs. */
 export type ExtraType = "wide" | "no_ball" | "bye" | "leg_bye";
 
@@ -25,6 +27,9 @@ export type Ball = {
   isWicket: boolean;
   dismissedBatter: string | null;
   createdAt: Date;
+  commentary?: string | null;
+  commentarySource?: "ai" | "fallback" | null;
+  deliveryDetail?: DeliveryDetail | null;
 };
 
 /** Fields needed to create a delivery before the API assigns its identity. */
@@ -41,4 +46,5 @@ export type NewBallInput = {
   isLegal: boolean;
   isWicket: boolean;
   dismissedBatter: string | null;
+  deliveryDetail?: DeliveryDetail | null;
 };

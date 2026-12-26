@@ -1,7 +1,10 @@
 import { eq } from "drizzle-orm";
 import type { FastifyRequest } from "fastify";
+import { z } from "zod";
 import { db } from "../db/client.js";
 import { users } from "../db/schema.js";
+
+const userIdSchema = z.uuid();
 
 export async function getAuthenticatedUser(request: FastifyRequest) {
   try {
@@ -9,6 +12,8 @@ export async function getAuthenticatedUser(request: FastifyRequest) {
   } catch {
     return null;
   }
+
+  if (!userIdSchema.safeParse(request.user.sub).success) return null;
 
   const [user] = await db
     .select({
