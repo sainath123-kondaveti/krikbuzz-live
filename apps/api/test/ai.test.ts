@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { AiError, createAiAdapter } from "../src/ai/adapter.js";
+import { getGroqQuotaConfig, retryAfterMs } from "../src/ai/quota.js";
 
 const config = {
   provider: "openai" as const,
@@ -123,6 +124,43 @@ test("provider failures log status without exposing credentials or content", asy
     latencyMs: (entries[0] as { latencyMs: number }).latencyMs,
     provider: "groq", httpStatus: 401, failureKind: "provider",
   });
+});
+
+test("Groq respects local quota and provider retry-after", async () => {
+  let calls = 0;
+  let deferred = 0;
+  const adapter = createAiAdapter({
+    config: { ...config, provider: "groq" },
+    quota: {
+      async reserve(operation) {
+        return operation === "commentary" ? { allowed: false, retryAfterMs: 90_000 } : { allowed: true };
+      },
+      async defer(ms) { deferred = ms; },
+    },
+    fetcher: async () => {
+      calls++;
+      return new Response("", { status: 429, headers: { "Retry-After": "12" } });
+    },
+    log: () => {},
+  });
+  const ball = { batter: "A", bowler: "B", batterRuns: 0, extras: 0,
+    extraType: null, totalRuns: 0, isLegal: true, isWicket: false, dismissedBatter: null };
+  await assert.rejects(adapter.commentate(ball), (e: unknown) =>
+    e instanceof AiError && e.kind === "rate_limited" && e.retryAfterMs === 90_000);
+  assert.equal(calls, 0);
+  await assert.rejects(adapter.moderate("Hello"), (e: unknown) =>
+    e instanceof AiError && e.kind === "rate_limited" && e.retryAfterMs === 12_000);
+  assert.equal(calls, 1);
+  assert.equal(deferred, 12_000);
+});
+
+test("Groq quota defaults and retry headers are bounded", () => {
+  assert.deepEqual(getGroqQuotaConfig({}), { day: 100, minute: 8, commentaryDay: 60, commentaryMinute: 4 });
+  assert.throws(() => getGroqQuotaConfig({ GROQ_COMMENTARY_PER_DAY: "101" }));
+  assert.equal(retryAfterMs(null), 60_000);
+  assert.equal(retryAfterMs("nonsense"), 60_000);
+  assert.equal(retryAfterMs("0"), 1_000);
+  assert.equal(retryAfterMs("Thu, 01 Jan 1970 00:00:20 GMT", 5_000), 15_000);
 });
 
 test("a slow provider is cancelled at the timeout", async () => {

@@ -1,7 +1,8 @@
 import { eq } from "drizzle-orm";
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { createAiAdapter } from "../ai/adapter.js";
+import { AiError, createAiAdapter } from "../ai/adapter.js";
+import type { AiQuota } from "../ai/quota.js";
 import { getAuthenticatedUser } from "../auth/require-user.js";
 import { publishChatMessage } from "../balls/event-hub.js";
 import { chatHistoryQuerySchema, decodeChatCursor, getChatHistory } from "../chat/history.js";
@@ -13,10 +14,11 @@ import { matches } from "../db/schema.js";
 
 const paramsSchema = z.object({ id: z.string().trim().min(1).max(100) });
 
-type ChatRouteOptions = { moderate?: (text: string) => Promise<{ allowed: boolean }> };
+type ChatRouteOptions = { moderate?: (text: string) => Promise<{ allowed: boolean }>; quota?: AiQuota };
 
 const chatRoutes: FastifyPluginAsync<ChatRouteOptions> = async (app, options) => {
   const ai = createAiAdapter({
+    quota: options.quota,
     log: (entry) => app.log.info({ ...entry }, "AI request"),
   });
 
@@ -88,7 +90,10 @@ const chatRoutes: FastifyPluginAsync<ChatRouteOptions> = async (app, options) =>
     let decision: { allowed: boolean };
     try {
       decision = await (options.moderate ?? ai.moderate)(body.data.text);
-    } catch {
+    } catch (error) {
+      if (error instanceof AiError && error.kind === "rate_limited" && error.retryAfterMs) {
+        reply.header("Retry-After", Math.ceil(error.retryAfterMs / 1000));
+      }
       return reply.code(503).send({
         error: "MODERATION_UNAVAILABLE",
         message: "Chat moderation is temporarily unavailable. Please try again.",

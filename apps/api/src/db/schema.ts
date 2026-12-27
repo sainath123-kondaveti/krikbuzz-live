@@ -249,3 +249,15 @@ export const ballCommentary = pgTable(
     ),
   ],
 );
+
+// Shared across API instances so background work cannot spend the interactive reserve.
+export const aiQuotas = pgTable("ai_quotas", {
+  key: varchar("key", { length: 150 }).primaryKey(),
+  day: integer("day").notNull().default(0),
+  minute: integer("minute").notNull().default(0),
+  dayRequests: integer("day_requests").notNull().default(0),
+  dayCommentary: integer("day_commentary").notNull().default(0),
+  minuteRequests: integer("minute_requests").notNull().default(0),
+  minuteCommentary: integer("minute_commentary").notNull().default(0),
+  cooldownUntil: timestamp("cooldown_until", { withTimezone: true }),
+});

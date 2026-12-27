@@ -3,6 +3,7 @@ import { and, asc, eq, gte, isNull, lte, or, sql } from "drizzle-orm";
 import type { FastifyBaseLogger } from "fastify";
 import { AiError, createAiAdapter } from "../ai/adapter.js";
 import { getAiConfig } from "../ai/config.js";
+import type { AiQuota } from "../ai/quota.js";
 import { publishCommentaryReady } from "../balls/event-hub.js";
 import { db } from "../db/client.js";
 import { ballCommentary, balls } from "../db/schema.js";
@@ -11,8 +12,16 @@ export function retryDelayMs(attempt: number): number {
   return Math.min(30_000, 1_000 * 2 ** Math.max(0, attempt - 1));
 }
 
-async function claimJob(maxAttempts: number, leaseMs: number) {
+async function claimJob(maxAttempts: number, leaseMs: number, expireOldJobs: boolean) {
   return db.transaction(async (transaction) => {
+    // Old jobs already have factual fallback text. Avoid spending quota on a
+    // backlog that is no longer useful to the live feed.
+    if (expireOldJobs) {
+      await transaction.update(ballCommentary).set({
+        status: "failed", updatedAt: sql`clock_timestamp()`,
+      }).where(and(eq(ballCommentary.status, "pending"),
+        sql`${ballCommentary.createdAt} < clock_timestamp() - interval '2 minutes'`));
+    }
     const expired = or(
       isNull(ballCommentary.leaseUntil),
       lte(ballCommentary.leaseUntil, sql`clock_timestamp()`),
@@ -53,18 +62,22 @@ async function claimJob(maxAttempts: number, leaseMs: number) {
 export function createCommentaryWorker(logger: FastifyBaseLogger, options: {
   config?: ReturnType<typeof getAiConfig>;
   commentate?: ReturnType<typeof createAiAdapter>["commentate"];
+  quota?: AiQuota;
 } = {}) {
   const config = options.config ?? getAiConfig();
   const ai = createAiAdapter({
     config,
+    quota: options.quota,
     log: (entry) => logger.info({ ...entry }, "AI request"),
   });
   const controller = new AbortController();
   let running: Promise<void> | null = null;
+  let pausedUntil = 0;
   const leaseMs = config.timeoutMs + 15_000;
 
   async function processOne(): Promise<boolean> {
-    const job = await claimJob(config.maxAttempts, leaseMs);
+    if (Date.now() < pausedUntil) return false;
+    const job = await claimJob(config.maxAttempts, leaseMs, config.provider === "groq");
     if (!job) return false;
 
     logger.info({
@@ -108,6 +121,16 @@ export function createCommentaryWorker(logger: FastifyBaseLogger, options: {
         return true;
       }
 
+      if (error instanceof AiError && error.kind === "rate_limited") {
+        pausedUntil = Math.max(pausedUntil, Date.now() + (error.retryAfterMs ?? 60_000));
+        await db.update(ballCommentary).set({
+          status: "failed", leaseUntil: null, updatedAt: sql`clock_timestamp()`,
+        }).where(ownsClaim);
+        logger.warn({ retryAfterMs: Math.max(0, pausedUntil - Date.now()) },
+          "Commentary paused; factual fallback retained");
+        return true;
+      }
+
       const terminal = job.attempt >= config.maxAttempts;
       const waitMs = retryDelayMs(job.attempt);
       await db.update(ballCommentary).set({
@@ -134,7 +157,8 @@ export function createCommentaryWorker(logger: FastifyBaseLogger, options: {
       }
       if (!worked && !controller.signal.aborted) {
         try {
-          await delay(1_000, undefined, { signal: controller.signal });
+          const wait = pausedUntil > Date.now() ? Math.min(60_000, pausedUntil - Date.now()) : 1_000;
+          await delay(Math.max(1, wait), undefined, { signal: controller.signal });
         } catch {
           // Shutdown interrupts the polling delay.
         }

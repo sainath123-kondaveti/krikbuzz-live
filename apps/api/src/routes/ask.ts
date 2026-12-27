@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import { createAiAdapter } from "../ai/adapter.js";
+import type { AiQuota } from "../ai/quota.js";
 import { getGroundedAnswer } from "../ask/answers.js";
 import { supportedQuestionIntent } from "../ask/intent.js";
 import { createAskRateLimiter } from "../ask/rate-limit.js";
@@ -11,11 +12,11 @@ import { matches } from "../db/schema.js";
 const paramsSchema = z.object({ id: z.string().trim().min(1).max(100) });
 const questionSchema = z.object({ question: z.string().trim().min(1).max(300) }).strict();
 
-type AskRouteOptions = { interpretQuestion?: ReturnType<typeof createAiAdapter>["interpretQuestion"] };
+type AskRouteOptions = { interpretQuestion?: ReturnType<typeof createAiAdapter>["interpretQuestion"]; quota?: AiQuota };
 
 const askRoutes: FastifyPluginAsync<AskRouteOptions> = async (app, options) => {
   const limit = createAskRateLimiter();
-  const ai = createAiAdapter({ log: (entry) => app.log.info({ ...entry }, "AI request") });
+  const ai = createAiAdapter({ quota: options.quota, log: (entry) => app.log.info({ ...entry }, "AI request") });
 
   app.post<{ Params: { id: string } }>("/matches/:id/ask", { bodyLimit: 2_048 }, async (request, reply) => {
     const rate = limit(request.ip);

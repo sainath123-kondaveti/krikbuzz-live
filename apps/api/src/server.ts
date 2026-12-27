@@ -17,8 +17,11 @@ import { createWicketPushWorker } from "./push/worker.js";
 import { createCommentaryWorker } from "./commentary/worker.js";
 import { getServerConfig, isAllowedOrigin } from "./config.js";
 import { getAiConfig } from "./ai/config.js";
+import { createGroqQuota } from "./ai/quota-store.js";
 
 const config = getServerConfig();
+const aiConfig = getAiConfig();
+const aiQuota = aiConfig.provider === "groq" ? createGroqQuota(aiConfig.model) : undefined;
 if (process.env.NODE_ENV === "production" && !getAiConfig().apiKey?.trim()) {
   throw new Error("The configured AI provider API key is required for production AI features");
 }
@@ -28,7 +31,7 @@ const app = Fastify({
 });
 
 const demoSimulator = createDemoSimulator(app.log);
-const commentaryWorker = createCommentaryWorker(app.log);
+const commentaryWorker = createCommentaryWorker(app.log, { config: aiConfig, quota: aiQuota });
 const pushWorker = createWicketPushWorker(app.log);
 
 app.addHook("onClose", async () => {
@@ -67,8 +70,8 @@ app.addHook("onRequest", async (request, reply) => {
 
 app.register(authRoutes, { prefix: "/api/auth" });
 app.register(predictionsRoutes, { prefix: "/api" });
-app.register(chatRoutes, { prefix: "/api" });
-app.register(askRoutes, { prefix: "/api" });
+app.register(chatRoutes, { prefix: "/api", quota: aiQuota });
+app.register(askRoutes, { prefix: "/api", quota: aiQuota });
 app.register(pushRoutes, { prefix: "/api" });
 app.register(liveRoutes);
 

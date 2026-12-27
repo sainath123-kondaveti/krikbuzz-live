@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { getAiConfig } from "./config.js";
 import { commentaryOptions, type CommentaryBall } from "./commentary-facts.js";
+import { retryAfterMs, type AiOperation, type AiQuota } from "./quota.js";
 
 export const matchIntents = [
   "current_score", "top_scorer", "legal_balls", "last_over",
@@ -35,13 +36,14 @@ const groqResponseSchema = z.object({
 });
 
 export class AiError extends Error {
-  constructor(public readonly kind: "configuration" | "timeout" | "provider" | "invalid_response") {
+  constructor(public readonly kind: "configuration" | "timeout" | "provider" | "invalid_response" | "rate_limited",
+    public readonly retryAfterMs?: number) {
     super(`AI request failed: ${kind}`);
     this.name = "AiError";
   }
 }
 
-type Operation = "moderation" | "commentary" | "intent";
+type Operation = AiOperation;
 type LogOutcome = (entry: {
   operation: Operation;
   outcome: "success" | "failure";
@@ -55,6 +57,7 @@ type AdapterOptions = {
   config?: ReturnType<typeof getAiConfig>;
   fetcher?: typeof fetch;
   log?: LogOutcome;
+  quota?: AiQuota;
 };
 
 function objectFormat(name: string, properties: Record<string, unknown>) {
@@ -95,6 +98,10 @@ export function createAiAdapter(options: AdapterOptions = {}) {
       if (!config.apiKey?.trim()) throw new AiError("configuration");
 
       const groq = config.provider === "groq";
+      if (groq && options.quota) {
+        const decision = await options.quota.reserve(operation);
+        if (!decision.allowed) throw new AiError("rate_limited", decision.retryAfterMs);
+      }
       const response = await fetcher(groq ? "https://api.groq.com/openai/v1/chat/completions" : "https://api.openai.com/v1/responses", {
         method: "POST",
         headers: {
@@ -122,6 +129,11 @@ export function createAiAdapter(options: AdapterOptions = {}) {
 
       if (!response.ok) {
         httpStatus = response.status;
+        if (groq && response.status === 429) {
+          const wait = retryAfterMs(response.headers.get("retry-after"));
+          await options.quota?.defer(wait);
+          throw new AiError("rate_limited", wait);
+        }
         throw new AiError("provider");
       }
 

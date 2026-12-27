@@ -118,6 +118,20 @@ Groq free-tier access is subject to model availability and rate limits. Continuo
 commentary can exhaust the allowance. Monitor usage and stop the simulator when
 it is not needed. Groq receives the same inputs as the OpenAI integration.
 
+The Groq integration uses PostgreSQL to share request budgets and provider
+cooldowns across API instances. Apply migration `0010_ai_quota.sql` before
+deploying this version. Defaults are 100 requests per UTC day and 8 per UTC
+minute, with commentary limited to 60 per day and 4 per minute. Override them
+with `GROQ_REQUESTS_PER_DAY`, `GROQ_REQUESTS_PER_MINUTE`,
+`GROQ_COMMENTARY_PER_DAY` and `GROQ_COMMENTARY_PER_MINUTE` to match your
+account's limits. These counters cover this app's requests only.
+
+When Groq returns 429, the app honors `Retry-After` across operations. Skipped
+commentary retains its factual fallback, and stale commentary jobs are not
+sent to Groq. Chat fails closed while moderation is unavailable. Ask can still
+answer supported questions from stored statistics. The free budget cannot
+provide a fresh model-generated line for every simulated delivery.
+
 ```env
 AI_PROVIDER=openai
 OPENAI_API_KEY=
