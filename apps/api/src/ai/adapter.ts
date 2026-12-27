@@ -27,6 +27,13 @@ const messageSchema = z.object({
   })),
 });
 
+const groqResponseSchema = z.object({
+  choices: z.array(z.object({
+    finish_reason: z.string(),
+    message: z.object({ content: z.string().nullable(), refusal: z.string().nullable().optional() }),
+  })).length(1),
+});
+
 export class AiError extends Error {
   constructor(public readonly kind: "configuration" | "timeout" | "provider" | "invalid_response") {
     super(`AI request failed: ${kind}`);
@@ -82,14 +89,23 @@ export function createAiAdapter(options: AdapterOptions = {}) {
     try {
       if (!config.apiKey?.trim()) throw new AiError("configuration");
 
-      const response = await fetcher("https://api.openai.com/v1/responses", {
+      const groq = config.provider === "groq";
+      const response = await fetcher(groq ? "https://api.groq.com/openai/v1/chat/completions" : "https://api.openai.com/v1/responses", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${config.apiKey}`,
           "Content-Type": "application/json",
         },
         signal,
-        body: JSON.stringify({
+        body: JSON.stringify(groq ? {
+          model: config.model,
+          messages: [
+            { role: "system", content: instructions },
+            { role: "user", content: JSON.stringify(input) },
+          ],
+          response_format: { type: "json_schema", json_schema: { name: format.name, strict: true, schema: format.schema } },
+          max_completion_tokens: 1000,
+        } : {
           model: config.model,
           store: false,
           instructions,
@@ -108,18 +124,25 @@ export function createAiAdapter(options: AdapterOptions = {}) {
         if (signal.aborted) throw new AiError("timeout");
         throw new AiError("invalid_response");
       }
-      const body = responseSchema.safeParse(raw);
-      if (!body.success || body.data.status !== "completed") {
-        throw new AiError("invalid_response");
-      }
-
       const texts: string[] = [];
-      for (const item of body.data.output) {
-        const message = messageSchema.safeParse(item);
-        if (!message.success) continue;
-        for (const part of message.data.content) {
-          if (part.type === "refusal") throw new AiError("invalid_response");
-          if (part.type === "output_text" && part.text) texts.push(part.text);
+      if (groq) {
+        const body = groqResponseSchema.safeParse(raw);
+        if (!body.success) throw new AiError("invalid_response");
+        const choice = body.data.choices[0];
+        if (choice.finish_reason !== "stop" || choice.message.refusal || !choice.message.content) {
+          throw new AiError("invalid_response");
+        }
+        texts.push(choice.message.content);
+      } else {
+        const body = responseSchema.safeParse(raw);
+        if (!body.success || body.data.status !== "completed") throw new AiError("invalid_response");
+        for (const item of body.data.output) {
+          const message = messageSchema.safeParse(item);
+          if (!message.success) continue;
+          for (const part of message.data.content) {
+            if (part.type === "refusal") throw new AiError("invalid_response");
+            if (part.type === "output_text" && part.text) texts.push(part.text);
+          }
         }
       }
       if (texts.length !== 1) throw new AiError("invalid_response");

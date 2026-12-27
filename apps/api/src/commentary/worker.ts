@@ -147,7 +147,7 @@ export function createCommentaryWorker(logger: FastifyBaseLogger, options: {
     start() {
       if (running || controller.signal.aborted) return;
       if (!config.apiKey?.trim()) {
-        logger.warn("Commentary worker paused: OPENAI_API_KEY is not configured");
+        logger.warn("Commentary worker paused: AI provider key is not configured");
         return;
       }
       running = Promise.all(Array.from({ length: 3 }, () => run())).then(() => undefined);

@@ -20,7 +20,7 @@ import { getAiConfig } from "./ai/config.js";
 
 const config = getServerConfig();
 if (process.env.NODE_ENV === "production" && !getAiConfig().apiKey?.trim()) {
-  throw new Error("OPENAI_API_KEY is required for production AI features");
+  throw new Error("The configured AI provider API key is required for production AI features");
 }
 
 const app = Fastify({

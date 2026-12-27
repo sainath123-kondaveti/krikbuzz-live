@@ -47,9 +47,9 @@ procedure below when needed. Do not reuse the public demo password elsewhere.
 
 | Use | Tool and behavior |
 | --- | --- |
-| Ball commentary | OpenAI Responses API selects a fact-based line in a background worker. A stored fallback keeps the feed available during provider delays. |
-| Fan moderation | OpenAI Responses API returns a structured allow/block decision. Unavailable moderation returns 503. |
-| Ask the Match | OpenAI Responses API classifies supported questions. The API formats answers from stored match statistics and refuses unsupported questions. |
+| Ball commentary | The configured AI provider selects a fact-based line in a background worker. A stored fallback keeps the feed available during provider delays. |
+| Fan moderation | The configured provider returns a structured allow/block decision. Unavailable moderation returns 503. |
+| Ask the Match | The configured provider classifies supported questions. The API formats answers from stored match statistics and refuses unsupported questions. |
 | Development | Codex assisted with code review, the ball-history contract fix, regression tests and documentation. Local tests were run to verify the changes. |
 
 The configured model is `AI_MODEL`. Provider calls can incur charges. Keys and
@@ -105,6 +105,18 @@ Edit `apps/api/.env` and set:
 - `DATABASE_URL` to the local PostgreSQL connection string. Percent-encode reserved characters in the URL password (for example, `@` becomes `%40`).
 - `JWT_SECRET` to a random value of at least 32 characters. You can generate one with `openssl rand -base64 48`.
 - `OPENAI_API_KEY` to your server-side OpenAI API key for moderation, commentary, and Ask. Keep the other AI settings from the template or use their defaults.
+
+For Groq, set these instead and keep the key server-side.
+
+```env
+AI_PROVIDER=groq
+GROQ_API_KEY=
+AI_MODEL=openai/gpt-oss-20b
+```
+
+Groq free-tier access is subject to model availability and rate limits. Continuous
+commentary can exhaust the allowance. Monitor usage and stop the simulator when
+it is not needed. Groq receives the same inputs as the OpenAI integration.
 
 ```env
 AI_PROVIDER=openai

@@ -78,6 +78,37 @@ test("missing credentials do not send a request", async () => {
     (error: unknown) => error instanceof AiError && error.kind === "configuration");
 });
 
+test("Groq uses strict structured output and validates moderation", async () => {
+  const adapter = createAiAdapter({
+    config: { ...config, provider: "groq", model: "openai/gpt-oss-20b" },
+    fetcher: async (url, init) => {
+      assert.equal(url, "https://api.groq.com/openai/v1/chat/completions");
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.response_format.json_schema.strict, true);
+      assert.deepEqual(JSON.parse(body.messages[1].content), { text: "Great boundary!" });
+      return Response.json({ choices: [{ finish_reason: "stop", message: { content: '{"allowed":true}' } }] });
+    },
+    log: () => {},
+  });
+  assert.deepEqual(await adapter.moderate("Great boundary!"), { allowed: true });
+});
+
+test("Groq incomplete and invalid decisions fail closed", async () => {
+  for (const choice of [
+    { finish_reason: "length", message: { content: '{"allowed":true}' } },
+    { finish_reason: "stop", message: { content: '{"allowed":"yes"}' } },
+    { finish_reason: "stop", message: { content: null } },
+  ]) {
+    const adapter = createAiAdapter({
+      config: { ...config, provider: "groq" },
+      fetcher: async () => Response.json({ choices: [choice] }),
+      log: () => {},
+    });
+    await assert.rejects(adapter.moderate("Hello"),
+      (error: unknown) => error instanceof AiError && error.kind === "invalid_response");
+  }
+});
+
 test("a slow provider is cancelled at the timeout", async () => {
   const adapter = createAiAdapter({
     config: { ...config, timeoutMs: 100 },
