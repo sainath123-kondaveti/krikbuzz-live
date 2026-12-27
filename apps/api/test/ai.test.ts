@@ -109,6 +109,22 @@ test("Groq incomplete and invalid decisions fail closed", async () => {
   }
 });
 
+test("provider failures log status without exposing credentials or content", async () => {
+  const entries: unknown[] = [];
+  const adapter = createAiAdapter({
+    config: { ...config, provider: "groq" },
+    fetcher: async () => new Response("private provider response", { status: 401 }),
+    log: (entry) => entries.push(entry),
+  });
+  await assert.rejects(adapter.moderate("private chat text"));
+  assert.equal(entries.length, 1);
+  assert.deepEqual(entries[0], {
+    operation: "moderation", outcome: "failure",
+    latencyMs: (entries[0] as { latencyMs: number }).latencyMs,
+    provider: "groq", httpStatus: 401, failureKind: "provider",
+  });
+});
+
 test("a slow provider is cancelled at the timeout", async () => {
   const adapter = createAiAdapter({
     config: { ...config, timeoutMs: 100 },

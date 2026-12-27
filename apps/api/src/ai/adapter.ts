@@ -46,6 +46,9 @@ type LogOutcome = (entry: {
   operation: Operation;
   outcome: "success" | "failure";
   latencyMs: number;
+  provider: "openai" | "groq";
+  httpStatus?: number;
+  failureKind?: AiError["kind"];
 }) => void;
 
 type AdapterOptions = {
@@ -83,6 +86,8 @@ export function createAiAdapter(options: AdapterOptions = {}) {
   ): Promise<T> {
     const started = Date.now();
     let outcome: "success" | "failure" = "failure";
+    let httpStatus: number | undefined;
+    let failureKind: AiError["kind"] | undefined;
     const timeout = AbortSignal.timeout(config.timeoutMs);
     const signal = cancellation ? AbortSignal.any([timeout, cancellation]) : timeout;
 
@@ -115,7 +120,10 @@ export function createAiAdapter(options: AdapterOptions = {}) {
         }),
       });
 
-      if (!response.ok) throw new AiError("provider");
+      if (!response.ok) {
+        httpStatus = response.status;
+        throw new AiError("provider");
+      }
 
       let raw: unknown;
       try {
@@ -159,11 +167,16 @@ export function createAiAdapter(options: AdapterOptions = {}) {
       outcome = "success";
       return result.data;
     } catch (error) {
-      if (error instanceof AiError) throw error;
-      if (timeout.aborted) throw new AiError("timeout");
-      throw new AiError("provider");
+      const failure = error instanceof AiError ? error
+        : new AiError(timeout.aborted ? "timeout" : "provider");
+      failureKind = failure.kind;
+      throw failure;
     } finally {
-      log({ operation, outcome, latencyMs: Date.now() - started });
+      // Never log credentials, prompts, headers or provider response bodies.
+      log({ operation, outcome, latencyMs: Date.now() - started, provider: config.provider,
+        ...(httpStatus === undefined ? {} : { httpStatus }),
+        ...(failureKind === undefined ? {} : { failureKind }),
+      });
     }
   }
 
