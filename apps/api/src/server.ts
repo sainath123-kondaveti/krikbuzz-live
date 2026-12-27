@@ -18,6 +18,9 @@ import { createCommentaryWorker } from "./commentary/worker.js";
 import { getServerConfig, isAllowedOrigin } from "./config.js";
 import { getAiConfig } from "./ai/config.js";
 import { createGroqQuota } from "./ai/quota-store.js";
+import { configureMatchBus, receiveMatchEvent, resetLocalSockets } from "./balls/event-hub.js";
+import { createRedisMatchBus } from "./balls/redis-bus.js";
+import { createSummaryWorker } from "./summary/worker.js";
 
 const config = getServerConfig();
 const aiConfig = getAiConfig();
@@ -29,13 +32,19 @@ if (process.env.NODE_ENV === "production" && !getAiConfig().apiKey?.trim()) {
 const app = Fastify({
   logger: true,
 });
+const redisUrl = process.env.REDIS_URL?.trim();
+if (redisUrl && !/^rediss?:\/\//.test(redisUrl)) throw new Error("REDIS_URL must use redis:// or rediss://");
+const matchBus = redisUrl ? createRedisMatchBus(redisUrl, app.log, receiveMatchEvent, resetLocalSockets) : undefined;
 
 const demoSimulator = createDemoSimulator(app.log);
 const commentaryWorker = createCommentaryWorker(app.log, { config: aiConfig, quota: aiQuota });
+const summaryWorker = createSummaryWorker(app.log, { config: aiConfig, quota: aiQuota });
 const pushWorker = createWicketPushWorker(app.log);
 
 app.addHook("onClose", async () => {
-  await Promise.all([demoSimulator.stop(), commentaryWorker.stop(), pushWorker.stop()]);
+  await Promise.all([demoSimulator.stop(), commentaryWorker.stop(), summaryWorker.stop(), pushWorker.stop()]);
+  configureMatchBus(undefined);
+  await matchBus?.stop();
   await closeDatabase();
 });
 
@@ -85,13 +94,19 @@ const start = async () => {
   try {
     await db.execute(sql`select 1`);
     app.log.info("Database connection established");
+    if (matchBus) {
+      await matchBus.start();
+      configureMatchBus(matchBus);
+    }
 
     await app.listen({ host: config.host, port: config.port });
     commentaryWorker.start();
+    summaryWorker.start();
     pushWorker.start();
     demoSimulator.start();
   } catch (error) {
     app.log.error(error);
+    await matchBus?.stop();
     await closeDatabase();
     process.exitCode = 1;
   }

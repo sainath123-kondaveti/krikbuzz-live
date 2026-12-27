@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export type AiOperation = "moderation" | "commentary" | "intent";
+export type AiOperation = "moderation" | "commentary" | "summary" | "intent";
 export type QuotaDecision = { allowed: true } | { allowed: false; retryAfterMs: number };
 export interface AiQuota {
   reserve(operation: AiOperation): Promise<QuotaDecision>;

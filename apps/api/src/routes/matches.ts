@@ -6,7 +6,8 @@ import type { DemoSimulator } from "../balls/demo-simulator.js";
 import { getMatchSnapshot } from "../balls/snapshot.js";
 import { getScorecard } from "../balls/scorecard.js";
 import { db } from "../db/client.js";
-import { ballCommentary, balls, matches } from "../db/schema.js";
+import { ballCommentary, balls, inningsSummaries, matches } from "../db/schema.js";
+import { desc } from "drizzle-orm";
 
 const matchParamsSchema = z.object({
   id: z.string().trim().min(1).max(100),
@@ -28,6 +29,17 @@ type MatchRouteOptions = {
 };
 
 const matchesRoutes: FastifyPluginAsync<MatchRouteOptions> = async (app, options) => {
+  app.get<{ Params: { id: string } }>("/matches/:id/innings-summaries", async (request, reply) => {
+    const params = matchParamsSchema.safeParse(request.params);
+    if (!params.success) return reply.code(400).send({ error: "Invalid match ID." });
+    const [match] = await db.select({ id: matches.id }).from(matches).where(eq(matches.id, params.data.id)).limit(1);
+    if (!match) return reply.code(404).send({ error: "Match not found." });
+    const summaries = await db.select({ innings: inningsSummaries.innings, endSeq: inningsSummaries.endSeq,
+      highlights: inningsSummaries.highlights, source: inningsSummaries.source, status: inningsSummaries.status })
+      .from(inningsSummaries).where(eq(inningsSummaries.matchId, params.data.id))
+      .orderBy(desc(inningsSummaries.innings)).limit(10);
+    return reply.header("Cache-Control", "no-store").send({ summaries });
+  });
   app.get<{ Params: { id: string } }>("/matches/:id/scorecard", async (request, reply) => {
     const params = matchParamsSchema.safeParse(request.params);
     if (!params.success) return reply.code(400).send({ error: "Invalid match ID." });

@@ -101,14 +101,14 @@ Disable provisioning and remove the temporary admin values afterward. The seed w
 | --- | --- |
 | M1 Authentication and roles | Implemented |
 | M2 Live feed and scoring | Implemented |
-| M3 WebSocket delivery and replay | Implemented, single API process |
+| M3 WebSocket delivery and replay | Implemented, Redis pub/sub available for multiple replicas |
 | M4 Predictions and leaderboard | Implemented |
 | M5 Fan chat and moderation | Implemented, moderation requires a provider |
 | M6 AI commentary and Ask | Implemented, with stored-fact answers and fallback commentary |
 | M7 Responsive interface | Implemented |
 | Wicket push, offline scorecards, voice Ask | Implemented, browser support and configuration required |
-| G1 Redis pub/sub | Not implemented |
-| G2 AI innings summary | Not implemented |
+| G1 Redis pub/sub | Implemented, requires shared `REDIS_URL` |
+| G2 AI innings summary | Implemented, three grounded highlights with factual fallback |
 
 ### Optional browser features
 
@@ -144,7 +144,7 @@ Check `/api/health`, `/api/matches` and `/api/matches/demo/score` on the API. In
 
 Authenticated requests use `Authorization: Bearer <token>`. The stack uses Next.js, Fastify, `@fastify/websocket` with `ws`, PostgreSQL and Drizzle. AI providers are OpenAI and Groq.
 
-For deployment, use a persistent Node.js 22 API service and managed PostgreSQL. Set `NODE_ENV=production`, `HOST=0.0.0.0`, the host-assigned `PORT`, the database and JWT secrets, a provider key, and exact HTTPS `WEB_ORIGINS`. Run migrations and the demo seed against the intended database before starting the API. Build with `pnpm --filter @krikbuzz/api build` and start with `pnpm --filter @krikbuzz/api start`. Deploy `apps/web` on Vercel with `NEXT_PUBLIC_API_URL` set to the public HTTPS API origin before building. Use one API instance for the demo. Review provider costs and quotas before leaving the simulator running.
+For deployment, use a persistent Node.js 22 API service and managed PostgreSQL. Set `NODE_ENV=production`, `HOST=0.0.0.0`, the host-assigned `PORT`, the database and JWT secrets, a provider key, and exact HTTPS `WEB_ORIGINS`. Run migrations and the demo seed against the intended database before starting the API. Build with `pnpm --filter @krikbuzz/api build` and start with `pnpm --filter @krikbuzz/api start`. Deploy `apps/web` on Vercel with `NEXT_PUBLIC_API_URL` set to the public HTTPS API origin before building. For multiple API instances, configure the same `REDIS_URL` and `DATABASE_URL` on every replica. Run migrations before deploying the new version. Review provider costs and quotas before leaving the simulator running.
 
 ## AI usage log
 
@@ -154,3 +154,13 @@ For deployment, use a persistent Node.js 22 API service and managed PostgreSQL. 
 | Moderation | The provider returns a structured decision. Unavailable moderation blocks submission. |
 | Ask | Supported questions are answered from stored match statistics. |
 | Development | Codex assisted with implementation review, regression tests and documentation. |
+
+### Redis and innings summaries
+
+Redis is optional for one API instance. For two or more, set `REDIS_URL` on every instance to the same private Redis or Valkey service. Use `rediss://` when the service requires TLS. Keep the URL and credentials server-side. All replicas also need the same PostgreSQL database, JWT secret and AI configuration.
+
+The simulator uses a renewable PostgreSQL lease so only one replica drives the demo. Redis distributes committed events to the other replicas. Clients recover missed balls from PostgreSQL on reconnect. A Redis interruption closes affected local sockets so clients reconnect and replay.
+
+After an innings reaches 120 legal balls or 10 wickets, the API queues three factual highlights. A background worker asks the configured model to select grounded wording, then broadcasts the result. The page displays the recorded facts while AI is unavailable or quota-limited. Summaries are generated for innings completed after deployment.
+
+To check two running replicas locally, set `API_URL_A` and `API_URL_B` to their HTTP origins and run `node scripts/check-redis-fanout.mjs`. The check connects 50 clients across both replicas and verifies replay.

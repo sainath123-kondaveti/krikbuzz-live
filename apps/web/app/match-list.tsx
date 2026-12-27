@@ -12,6 +12,7 @@ import { describeBall } from "./ball-commentary";
 import { getPublicJson } from "./public-data-cache";
 import { Skeleton, Spinner } from "./skeleton";
 import { ScorecardPanel } from "./scorecard-panel";
+import { InningsSummary } from "./innings-summary";
 import { OfflineScoreSync, WicketNotifications } from "./pwa-client";
 
 const MemoPredictionPanel = memo(PredictionPanel);
@@ -116,6 +117,7 @@ function MatchCard({
         <OfflineScoreSync matchId={match.id} homeTeam={match.homeTeam} awayTeam={match.awayTeam} score={score} />
         <WicketNotifications matchId={match.id} token={token} />
         <ScorecardPanel matchId={match.id} innings={score.innings} />
+        <InningsSummary matchId={match.id} innings={score.innings} version={feed.summaryUpdateVersion} />
         <div className="grid gap-5 lg:grid-cols-[1.5fr_1fr]">
           <CommentaryTimeline matchId={match.id} balls={feed.balls} lastSeq={feed.lastAppliedSeq}
             status={feed.status} error={feed.error} />

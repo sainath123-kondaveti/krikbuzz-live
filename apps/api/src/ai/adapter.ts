@@ -2,6 +2,7 @@ import { z } from "zod";
 import { getAiConfig } from "./config.js";
 import { commentaryOptions, type CommentaryBall } from "./commentary-facts.js";
 import { retryAfterMs, type AiOperation, type AiQuota } from "./quota.js";
+import type { HighlightOptions } from "../summary/facts.js";
 
 export const matchIntents = [
   "current_score", "top_scorer", "legal_balls", "last_over",
@@ -193,6 +194,19 @@ export function createAiAdapter(options: AdapterOptions = {}) {
   }
 
   return {
+    async summarizeInnings(options: HighlightOptions, cancellation?: AbortSignal) {
+      const [a, b, c] = options;
+      const schema = z.object({ highlight1: z.string(), highlight2: z.string(), highlight3: z.string() })
+        .strict().refine((r) => a.includes(r.highlight1) && b.includes(r.highlight2) && c.includes(r.highlight3));
+      const result = await request("summary",
+        "Summarize this completed cricket innings by selecting one approved factual sentence from each of the three lists. Copy the sentences exactly, in order. Do not add facts.",
+        { options }, objectFormat("innings_summary", {
+          highlight1: { type: "string", enum: a },
+          highlight2: { type: "string", enum: b },
+          highlight3: { type: "string", enum: c },
+        }), schema, cancellation);
+      return [result.highlight1, result.highlight2, result.highlight3];
+    },
     moderate(text: string) {
       return request(
         "moderation",

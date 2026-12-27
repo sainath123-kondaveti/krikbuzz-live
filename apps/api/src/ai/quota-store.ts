@@ -9,6 +9,7 @@ export function createGroqQuota(model: string, limits = getGroqQuotaConfig()): A
 
   return {
     async reserve(operation): Promise<QuotaDecision> {
+      const background = operation === "commentary" || operation === "summary";
       return db.transaction(async (tx) => {
         await tx.insert(aiQuotas).values({ key }).onConflictDoNothing();
         const [row] = await tx.select().from(aiQuotas).where(eq(aiQuotas.key, key)).for("update");
@@ -21,17 +22,17 @@ export function createGroqQuota(model: string, limits = getGroqQuotaConfig()): A
         const minuteRequests = row.minute === minute ? row.minuteRequests : 0;
         const minuteCommentary = row.minute === minute ? row.minuteCommentary : 0;
         let wait = Math.max(0, (row.cooldownUntil?.getTime() ?? 0) - now);
-        if (dayRequests >= limits.day || (operation === "commentary" && dayCommentary >= limits.commentaryDay)) {
+        if (dayRequests >= limits.day || (background && dayCommentary >= limits.commentaryDay)) {
           wait = Math.max(wait, (day + 1) * 86_400_000 - now);
         }
-        if (minuteRequests >= limits.minute || (operation === "commentary" && minuteCommentary >= limits.commentaryMinute)) {
+        if (minuteRequests >= limits.minute || (background && minuteCommentary >= limits.commentaryMinute)) {
           wait = Math.max(wait, (minute + 1) * 60_000 - now);
         }
         if (wait > 0) return { allowed: false, retryAfterMs: Math.ceil(wait) };
         await tx.update(aiQuotas).set({
           day, minute, dayRequests: dayRequests + 1, minuteRequests: minuteRequests + 1,
-          dayCommentary: dayCommentary + Number(operation === "commentary"),
-          minuteCommentary: minuteCommentary + Number(operation === "commentary"),
+          dayCommentary: dayCommentary + Number(background),
+          minuteCommentary: minuteCommentary + Number(background),
         }).where(eq(aiQuotas.key, key));
         return { allowed: true };
       });

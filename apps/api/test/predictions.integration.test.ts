@@ -44,6 +44,11 @@ test("prediction submission, locking, scoring and leaderboard", { skip: !testUrl
       for (const statement of migration.replaceAll('"public".', `"${schema}".`).split("--> statement-breakpoint")) {
         if (statement.trim()) await tx.unsafe(statement);
       }
+      const summariesMigration = (await readFile(new URL("../drizzle/0011_lethal_hiroim.sql", import.meta.url), "utf8"))
+        .replaceAll('"public"."matches"', `"${schema}"."matches"`);
+      for (const statement of summariesMigration.split("--> statement-breakpoint")) {
+        if (statement.trim()) await tx.unsafe(statement);
+      }
     });
     const url = new URL(testUrl!);
     url.searchParams.set("search_path", `${schema},public`);

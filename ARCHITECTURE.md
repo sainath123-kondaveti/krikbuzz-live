@@ -8,6 +8,7 @@ flowchart TD
   API -->|Drizzle queries| DB[("PostgreSQL")]
   Simulator["Demo simulator"] -->|Persist deliveries| DB
   Simulator -->|Committed events| Hub["Match event hub"]
+  Hub <-->|Shared events| Redis[("Redis pub/sub")]
   Hub -->|Live events| API
   API -->|Moderation and Ask| AI["AI provider"]
   DB -->|Queued jobs| Worker["Background workers"]
@@ -33,6 +34,8 @@ The simulator, event hub and workers run with the API. The browser uses HTTP for
 | `push_subscriptions` | User and match subscriptions for wicket alerts |
 | `wicket_push_jobs` | Delivery jobs linked to balls and subscriptions |
 | `ai_quotas` | Shared provider request budgets and cooldowns |
+| `service_leases` | Renewable simulator ownership across replicas |
+| `innings_summaries` | Three grounded highlights, source, job state and retries per completed innings |
 
 ## Data flow
 
@@ -48,5 +51,7 @@ The simulator, event hub and workers run with the API. The browser uses HTTP for
 - **Scoring:** Only legal deliveries count toward an over. All runs, including extras, count toward prediction buckets. Exact picks earn 10 points, adjacent buckets 3, and other picks 0.
 - **Replay:** Persisted history supports recovery after disconnection. Bounded socket buffers close slow clients so they can reconnect and replay.
 - **AI reliability:** Commentary runs in the background with a factual fallback. Chat fails closed if moderation is unavailable. Ask uses stored statistics for supported questions.
-- **Scaling:** The simulator, event hub and some rate limits are process-local. Run one API replica. Multiple replicas would require simulator leadership, shared fan-out and shared rate limits. Redis pub/sub is not implemented.
+- **Scaling:** Set a shared `REDIS_URL` for multiple replicas. A PostgreSQL lease elects the simulator and match locks guard sequence allocation. Redis pub/sub distributes events; sequence gaps are repaired from PostgreSQL. Pub/sub is not durable, so chat history is recovered over HTTP and balls are replayed. Redis outages interrupt live fan-out and trigger socket reconnects.
 - **Offline and push:** The service worker caches public scorecards. Push needs VAPID credentials, permission and browser support. Authentication, chat, predictions and Ask require a network connection.
+
+- **Innings summaries:** The final delivery transaction stores three factual highlights and queues a worker. The model selects approved wording from bounded innings statistics. The worker shares the background AI budget with commentary and retains the facts if generation fails.

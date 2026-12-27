@@ -3,6 +3,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
 import {
   subscribeToMatch,
+  subscribeToHubReset,
   type MatchEvent,
 } from "../balls/event-hub.js";
 import type { Ball } from "../balls/types.js";
@@ -30,12 +31,15 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
     let replaying = true;
     let lastSentSeq = 0;
     let unsubscribe = () => {};
+    let unsubscribeReset = () => {};
+    let delivery = Promise.resolve();
     const bufferedEvents: MatchEvent[] = [];
 
     const cleanup = () => {
       if (!active) return;
       active = false;
       unsubscribe();
+      unsubscribeReset();
     };
 
     socket.once("close", cleanup);
@@ -104,14 +108,34 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
       }
     };
 
-    const sendEvent = (event: MatchEvent): void => {
+    const sendEvent = async (event: MatchEvent): Promise<void> => {
       if (event.type === "ball") {
+        // Pub/sub can lose a message during a connection interruption or
+        // deliver events from different publishers out of sequence.
+        while (active && lastSentSeq + 1 < event.ball.seq) {
+          const rows = await db.select({ ball: balls, commentary: ballCommentary.text,
+            commentarySource: ballCommentary.source }).from(balls)
+            .leftJoin(ballCommentary, eq(ballCommentary.ballId, balls.id))
+            .where(and(eq(balls.matchId, matchId), gt(balls.seq, lastSentSeq), lte(balls.seq, event.ball.seq)))
+            .orderBy(asc(balls.seq)).limit(REPLAY_PAGE_SIZE);
+          if (!rows.length || rows[0].ball.seq !== lastSentSeq + 1) {
+            socket.close(1013, "Sequence gap; reconnect to replay");
+            cleanup();
+            return;
+          }
+          for (const row of rows) sendBall({ ...row.ball, extraType: row.ball.extraType as Ball["extraType"],
+            commentary: row.commentary, commentarySource: row.commentarySource as Ball["commentarySource"] });
+        }
         sendBall(event.ball);
       } else {
         sendNonBallEvent(event);
       }
     };
 
+    unsubscribeReset = subscribeToHubReset(() => {
+      socket.close(1013, "Live connection interrupted; reconnect to replay");
+      cleanup();
+    });
     unsubscribe = subscribeToMatch(matchId, (event) => {
       if (!active) return;
 
@@ -125,7 +149,11 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
         return;
       }
 
-      sendEvent(event);
+      delivery = delivery.then(() => sendEvent(event)).catch((error: unknown) => {
+        app.log.error({ err: error, matchId }, "WebSocket event delivery failed");
+        socket.close(1011, "Reconnect to replay");
+        cleanup();
+      });
     });
 
     const replay = async (): Promise<void> => {
@@ -180,7 +208,7 @@ const liveRoutes: FastifyPluginAsync = async (app) => {
       // Balls can also appear in persisted replay; sendBall deduplicates them
       // by sequence. Non-ball events are sent in their published order.
       for (const event of bufferedEvents) {
-        sendEvent(event);
+        await sendEvent(event);
         if (!active) return;
       }
       bufferedEvents.length = 0;

@@ -261,3 +261,28 @@ export const aiQuotas = pgTable("ai_quotas", {
   minuteCommentary: integer("minute_commentary").notNull().default(0),
   cooldownUntil: timestamp("cooldown_until", { withTimezone: true }),
 });
+
+// A short renewable lease elects one simulator across API instances.
+export const serviceLeases = pgTable("service_leases", {
+  key: varchar("key", { length: 100 }).primaryKey(),
+  owner: uuid("owner").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+export const inningsSummaries = pgTable("innings_summaries", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  matchId: varchar("match_id", { length: 100 }).notNull().references(() => matches.id, { onDelete: "cascade" }),
+  innings: integer("innings").notNull(),
+  endSeq: integer("end_seq").notNull(),
+  highlights: jsonb("highlights").$type<string[]>().notNull(),
+  status: commentaryStatus("status").notNull().default("pending"),
+  source: varchar("source", { length: 10 }).notNull().default("fallback"),
+  attempts: integer("attempts").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  uniqueIndex("innings_summaries_match_innings_idx").on(table.matchId, table.innings),
+  index("innings_summaries_pending_idx").on(table.status, table.nextAttemptAt),
+  check("innings_summaries_source_valid", sql`${table.source} in ('ai', 'fallback')`),
+]);

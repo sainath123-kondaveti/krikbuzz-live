@@ -8,10 +8,12 @@ import type { Ball, NewBallInput } from "./types.js";
 import { deliveryDetailSchema } from "./delivery-detail.js";
 import { fallbackCommentary } from "../commentary/fallback.js";
 import { isCommentaryHighlight } from "../commentary/priority.js";
+import { queueCompletedInnings } from "../summary/facts.js";
 
 export type PersistedBallResult = {
   ball: Ball;
   predictionScored: { innings: number; over: number } | null;
+  inningsCompleted: boolean;
 };
 
 const newBallInputSchema = z
@@ -100,6 +102,7 @@ export async function persistBall(
   matchId: string,
   input: NewBallInput,
   expectedPreviousSeq?: number,
+  minimumIntervalMs = 0,
 ): Promise<PersistedBallResult | null> {
   const validatedInput = newBallInputSchema.parse(input);
 
@@ -116,7 +119,8 @@ export async function persistBall(
     }
 
     const [latestBall] = await transaction
-      .select({ seq: balls.seq })
+      .select({ seq: balls.seq, tooSoon: sql<boolean>`${balls.createdAt} >
+        clock_timestamp() - ${minimumIntervalMs} * interval '1 millisecond'` })
       .from(balls)
       .where(eq(balls.matchId, matchId))
       .orderBy(desc(balls.seq))
@@ -126,6 +130,9 @@ export async function persistBall(
     // A second simulator may have advanced the match since state restoration.
     // Reject its stale delivery while holding the match lock.
     if (expectedPreviousSeq !== undefined && previousSeq !== expectedPreviousSeq) return null;
+    // Multiple API instances may run the demo clock. The match row lock
+    // makes this database-clock check atomic across all of them.
+    if (minimumIntervalMs > 0 && latestBall?.tooSoon) return null;
     const nextSeq = previousSeq + 1;
     const [savedBall] = await transaction
       .insert(balls)
@@ -135,6 +142,9 @@ export async function persistBall(
         seq: nextSeq,
       })
       .returning();
+
+    const inningsCompleted = (savedBall.isWicket || savedBall.overNumber >= 20) &&
+      await queueCompletedInnings(transaction, matchId, savedBall.innings, savedBall.seq);
 
     // The job commits with the ball, so a restart cannot lose it.
     const commentary = fallbackCommentary({ ...savedBall, extraType: savedBall.extraType as Ball["extraType"] | null });
@@ -217,6 +227,7 @@ export async function persistBall(
         commentarySource: "fallback",
       },
       predictionScored,
+      inningsCompleted,
     };
   });
 }

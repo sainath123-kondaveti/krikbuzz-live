@@ -42,6 +42,7 @@ type FeedState = {
   status: LiveFeedStatus;
   error: string | null;
   predictionUpdateVersion: number;
+  summaryUpdateVersion: number;
   lastPredictionScored: { innings: number; over: number } | null;
 };
 
@@ -71,6 +72,7 @@ const emptyFeed = (): FeedState => ({
   status: "connecting",
   error: null,
   predictionUpdateVersion: 0,
+  summaryUpdateVersion: 0,
   lastPredictionScored: null,
 });
 
@@ -415,6 +417,13 @@ export function useLiveFeed(matchId: string): FeedState & { chat: ReturnType<typ
             typeof parsed.text === "string" && parsed.text.length > 0 && parsed.text.length <= 500) {
             applyCommentary(parsed.ballId, parsed.seq as number, parsed.text);
           }
+          return;
+        }
+
+        if (isRecord(parsed) && parsed.type === "innings_summary_ready") {
+          if (parsed.matchId === matchId) setFeed((current) => ({
+            ...current, summaryUpdateVersion: current.summaryUpdateVersion + 1,
+          }));
           return;
         }
 

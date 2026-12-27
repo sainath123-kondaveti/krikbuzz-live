@@ -55,6 +55,19 @@ test("commentary and intent validate structured results", async () => {
     (error: unknown) => error instanceof AiError && error.kind === "invalid_response");
 });
 
+test("innings summaries accept only the three recorded highlight choices", async () => {
+  const choices: [string[], string[], string[]] = [["100/2"], ["A scored 50"], ["Over 4 cost 12"]];
+  const valid = adapterWith(async () => completed({
+    highlight1: "100/2", highlight2: "A scored 50", highlight3: "Over 4 cost 12",
+  }));
+  assert.deepEqual(await valid.summarizeInnings(choices), ["100/2", "A scored 50", "Over 4 cost 12"]);
+  const invalid = adapterWith(async () => completed({
+    highlight1: "200/2", highlight2: "A scored 50", highlight3: "Over 4 cost 12",
+  }));
+  await assert.rejects(invalid.summarizeInnings(choices),
+    (error: unknown) => error instanceof AiError && error.kind === "invalid_response");
+});
+
 test("refusals, incomplete responses, and provider errors fail closed", async () => {
   for (const response of [
     Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "refusal" }] }] }),
