@@ -14,9 +14,18 @@ export function retryDelayMs(attempt: number): number {
 
 async function claimJob(maxAttempts: number, leaseMs: number, expireOldJobs: boolean) {
   return db.transaction(async (transaction) => {
-    // Old jobs already have factual fallback text. Avoid spending quota on a
-    // backlog that is no longer useful to the live feed.
+    // Groq's free quota cannot cover every delivery. Retain the factual
+    // commentary for ordinary balls, including jobs queued before deployment.
     if (expireOldJobs) {
+      await transaction.update(ballCommentary).set({
+        status: "ready", source: "fallback", leaseUntil: null,
+        text: sql`coalesce(nullif(trim(${ballCommentary.text}), ''), 'Delivery recorded.')`,
+        updatedAt: sql`clock_timestamp()`,
+      }).where(and(or(eq(ballCommentary.status, "pending"), and(eq(ballCommentary.status, "processing"),
+        or(isNull(ballCommentary.leaseUntil), lte(ballCommentary.leaseUntil, sql`clock_timestamp()`)))),
+        sql`exists (select 1 from ${balls} where ${balls.id} = ${ballCommentary.ballId}
+          and not (${balls.isWicket} or ${balls.batterRuns} in (4, 6)))`));
+      // Old highlight jobs already have factual fallback text too.
       await transaction.update(ballCommentary).set({
         status: "failed", updatedAt: sql`clock_timestamp()`,
       }).where(and(eq(ballCommentary.status, "pending"),
@@ -38,14 +47,17 @@ async function claimJob(maxAttempts: number, leaseMs: number, expireOldJobs: boo
       ballId: ballCommentary.ballId,
       attempts: ballCommentary.attempts,
       createdAt: ballCommentary.createdAt,
-    }).from(ballCommentary).where(and(
+    }).from(ballCommentary).innerJoin(balls, eq(balls.id, ballCommentary.ballId)).where(and(
       sql`${ballCommentary.attempts} < ${maxAttempts}`,
+      ...(expireOldJobs ? [sql`(${balls.isWicket} or ${balls.batterRuns} in (4, 6))`] : []),
       or(
         and(eq(ballCommentary.status, "pending"), lte(ballCommentary.nextAttemptAt, sql`clock_timestamp()`)),
         and(eq(ballCommentary.status, "processing"), expired),
       ),
-    )).orderBy(asc(ballCommentary.nextAttemptAt), asc(ballCommentary.createdAt))
-      .limit(1).for("update", { skipLocked: true });
+    )).orderBy(
+      ...(expireOldJobs ? [sql`case when ${balls.isWicket} then 0 when ${balls.batterRuns} in (4, 6) then 1 else 2 end`] : []),
+      asc(ballCommentary.nextAttemptAt), asc(ballCommentary.createdAt),
+    ).limit(1).for("update", { skipLocked: true, of: ballCommentary });
 
     if (!job) return null;
     const attempt = job.attempts + 1;

@@ -7,6 +7,7 @@ import { bucketRuns, scorePrediction, summarizeOver } from "../predictions/rules
 import type { Ball, NewBallInput } from "./types.js";
 import { deliveryDetailSchema } from "./delivery-detail.js";
 import { fallbackCommentary } from "../commentary/fallback.js";
+import { isCommentaryHighlight } from "../commentary/priority.js";
 
 export type PersistedBallResult = {
   ball: Ball;
@@ -137,7 +138,11 @@ export async function persistBall(
 
     // The job commits with the ball, so a restart cannot lose it.
     const commentary = fallbackCommentary({ ...savedBall, extraType: savedBall.extraType as Ball["extraType"] | null });
-    await transaction.insert(ballCommentary).values({ ballId: savedBall.id, text: commentary, source: "fallback" });
+    await transaction.insert(ballCommentary).values({
+      ballId: savedBall.id, text: commentary, source: "fallback",
+      // Groq's limited budget is reserved for highlights and interactive requests.
+      status: process.env.AI_PROVIDER === "groq" && !isCommentaryHighlight(savedBall) ? "ready" : "pending",
+    });
     // Queue notifications atomically with the wicket. Network delivery runs
     // outside this transaction and never delays the ball broadcast.
     if (savedBall.isWicket && getPushConfig()) {

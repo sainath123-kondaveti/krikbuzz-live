@@ -92,6 +92,42 @@ test("M6 backfill, asynchronous commentary, failures and grounded Ask", { skip: 
     assert.match((await ask("What is the current score?")).json().answer, /7\/0/);
     assert.match((await ask("Who will win tomorrow?")).json().answer, /I can answer questions/);
     assert.equal((await ask("What is the score in the previous innings?")).statusCode, 200);
+
+    const previousProvider = process.env.AI_PROVIDER;
+    const pushKeys = ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT"] as const;
+    const previousPush = pushKeys.map((key) => process.env[key]);
+    try {
+      process.env.AI_PROVIDER = "groq";
+      for (const key of pushKeys) process.env[key] = "";
+      const ordinary = await persistBall("demo", { ...delivery, overNumber: 2, ballInOver: 2 });
+      const boundary = await persistBall("demo", { ...delivery, overNumber: 2, ballInOver: 3, batterRuns: 4, totalRuns: 4 });
+      const wicket = await persistBall("demo", { ...delivery, overNumber: 2, ballInOver: 4,
+        batterRuns: 0, totalRuns: 0, isWicket: true, dismissedBatter: "A" });
+      const [ordinaryJob] = await database.db.select().from(ballCommentary)
+        .where(eq(ballCommentary.ballId, ordinary!.ball.id));
+      assert.equal(ordinaryJob.status, "ready");
+      assert.equal(ordinaryJob.source, "fallback");
+      const seen: string[] = [];
+      const highlightWorker = createCommentaryWorker(app.log, {
+        config: { ...config, provider: "groq" },
+        commentate: async (ball) => {
+          seen.push(ball.id);
+          return { text: ball.isWicket ? "Wicket!" : "Four runs!" };
+        },
+      });
+      assert.equal(await highlightWorker.processOne(), true);
+      assert.equal(await highlightWorker.processOne(), true);
+      assert.deepEqual(seen, [wicket!.ball.id, boundary!.ball.id]);
+      assert.equal(await highlightWorker.processOne(), false);
+    } finally {
+      if (previousProvider === undefined) delete process.env.AI_PROVIDER;
+      else process.env.AI_PROVIDER = previousProvider;
+      pushKeys.forEach((key, index) => {
+        const value = previousPush[index];
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      });
+    }
   } finally {
     await app.close();
     await closeDatabase?.();

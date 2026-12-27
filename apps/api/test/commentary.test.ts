@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { commentaryOptions } from "../src/ai/commentary-facts.js";
 import { retryDelayMs } from "../src/commentary/worker.js";
+import { isCommentaryHighlight } from "../src/commentary/priority.js";
 import { publishCommentaryReady, subscribeToMatch, type MatchEvent } from "../src/balls/event-hub.js";
 import { deliveryDetailSchema, simulateDeliveryDetail } from "../src/balls/delivery-detail.js";
 
@@ -9,6 +10,15 @@ const ball = {
   batter: "Batter A", bowler: "Bowler B", batterRuns: 4, extras: 0,
   extraType: null, totalRuns: 4, isLegal: true, isWicket: false, dismissedBatter: null,
 } as const;
+
+test("Groq commentary prioritizes wickets and batter boundaries", () => {
+  assert.equal(isCommentaryHighlight({ isWicket: true, batterRuns: 0 }), true);
+  assert.equal(isCommentaryHighlight({ isWicket: false, batterRuns: 4 }), true);
+  assert.equal(isCommentaryHighlight({ isWicket: false, batterRuns: 6 }), true);
+  assert.equal(isCommentaryHighlight({ isWicket: false, batterRuns: 1 }), false);
+  // Four extras alone are not a boundary off the bat.
+  assert.equal(isCommentaryHighlight({ isWicket: false, batterRuns: 0 }), false);
+});
 
 test("commentary choices use recorded runs and dismissal facts", () => {
   assert.ok(commentaryOptions(ball).includes("Four runs."));
