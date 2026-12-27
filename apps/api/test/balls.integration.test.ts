@@ -55,6 +55,18 @@ test("ball history returns all missed deliveries unless a limit is requested", {
     assert.equal((await get("limit=1001")).statusCode, 400);
     assert.equal((await get("since=invalid")).statusCode, 400);
     assert.equal((await app.inject("/api/matches/missing/balls")).statusCode, 404);
+
+    const { persistBall } = await import("../src/balls/persist-ball.js");
+    await admin`insert into ${admin(schema)}.matches (id, home_team, away_team) values ('race', 'A', 'B')`;
+    const delivery = {
+      innings: 1, overNumber: 1, ballInOver: 1, batter: "A", bowler: "B",
+      batterRuns: 0, extras: 0, extraType: null, totalRuns: 0, isLegal: true,
+      isWicket: false, dismissedBatter: null,
+    };
+    const competing = await Promise.all([
+      persistBall("race", delivery, 0), persistBall("race", delivery, 0),
+    ]);
+    assert.equal(competing.filter(Boolean).length, 1);
   } finally {
     await app.close();
     await closeDatabase?.();

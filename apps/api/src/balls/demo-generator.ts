@@ -123,10 +123,17 @@ export function restoreDemoGeneratorPage(
       throw new Error(`Stored demo ball history is missing sequence ${previousSeq + 1}`);
     }
 
+    // Older deployments could persist two deliveries at the same display
+    // position. Keep both events in history, but use the repeated position
+    // only once when reconstructing the over's legal-ball counter.
+    const repeatedPosition = state.deliveriesInOver > 0 &&
+      ball.innings === state.innings && ball.overNumber === state.overNumber &&
+      ball.ballInOver === state.deliveriesInOver;
+
     if (
       ball.innings !== state.innings ||
       ball.overNumber !== state.overNumber ||
-      ball.ballInOver !== state.deliveriesInOver + 1
+      (!repeatedPosition && ball.ballInOver !== state.deliveriesInOver + 1)
     ) {
       throw new Error(`Stored demo ball sequence ${ball.seq} has inconsistent over positions`);
     }
@@ -142,7 +149,11 @@ export function restoreDemoGeneratorPage(
         state.strikerIndex = recordedIndex;
       }
     }
-    state = advanceState(state, ball.isLegal, ball.isWicket, getRunningRuns(ball));
+    const next = advanceState(state, repeatedPosition ? false : ball.isLegal, ball.isWicket, getRunningRuns(ball));
+    if (repeatedPosition && next.innings === state.innings && next.overNumber === state.overNumber) {
+      next.deliveriesInOver = state.deliveriesInOver;
+    }
+    state = next;
     previousSeq = ball.seq;
   }
 

@@ -46,3 +46,21 @@ test("incremental scores and paged restoration match full history across innings
   assert.deepEqual(restoreDemoGeneratorState(history), state);
   assert.throws(() => restoreDemoGeneratorPage(history.slice(1, 2), initialDemoGeneratorState, 0));
 });
+
+test("restores legacy repeated display positions across page boundaries", () => {
+  let state = { ...initialDemoGeneratorState };
+  const history: Ball[] = [];
+  for (let index = 0; index < 8; index++) {
+    const generated = createNextDemoDelivery(state, () => 0.1);
+    state = generated.nextState;
+    history.push({ ...generated.delivery, id: String(index), matchId: "demo",
+      seq: index + 1, createdAt: new Date(0) });
+  }
+  // A legacy writer recorded a second event at position 2.
+  history.splice(2, 0, { ...history[1], id: "duplicate" });
+  history.forEach((ball, index) => { ball.seq = index + 1; });
+  const firstPage = restoreDemoGeneratorPage(history.slice(0, 3), initialDemoGeneratorState, 0);
+  assert.deepEqual(restoreDemoGeneratorPage(history.slice(3), firstPage, 3), state);
+  assert.deepEqual(restoreDemoGeneratorState(history), state);
+  assert.throws(() => restoreDemoGeneratorPage([{ ...history[3], ballInOver: 9 }], firstPage, 3));
+});

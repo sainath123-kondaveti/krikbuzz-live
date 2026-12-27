@@ -98,6 +98,7 @@ const newBallInputSchema = z
 export async function persistBall(
   matchId: string,
   input: NewBallInput,
+  expectedPreviousSeq?: number,
 ): Promise<PersistedBallResult | null> {
   const validatedInput = newBallInputSchema.parse(input);
 
@@ -120,7 +121,11 @@ export async function persistBall(
       .orderBy(desc(balls.seq))
       .limit(1);
 
-    const nextSeq = (latestBall?.seq ?? 0) + 1;
+    const previousSeq = latestBall?.seq ?? 0;
+    // A second simulator may have advanced the match since state restoration.
+    // Reject its stale delivery while holding the match lock.
+    if (expectedPreviousSeq !== undefined && previousSeq !== expectedPreviousSeq) return null;
+    const nextSeq = previousSeq + 1;
     const [savedBall] = await transaction
       .insert(balls)
       .values({

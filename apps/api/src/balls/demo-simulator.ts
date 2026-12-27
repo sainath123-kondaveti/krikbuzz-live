@@ -22,12 +22,12 @@ export type DemoSimulator = {
 };
 
 export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
-  const states = new Map<string, DemoGeneratorState>();
+  const states = new Map<string, { state: DemoGeneratorState; seq: number }>();
   let stopped = true;
   let timer: NodeJS.Timeout | undefined;
   let operation: Promise<void> = Promise.resolve();
 
-  const loadState = async (matchId: string): Promise<DemoGeneratorState | null> => {
+  const loadState = async (matchId: string): Promise<{ state: DemoGeneratorState; seq: number } | null> => {
     const [match] = await db
       .select({ id: matches.id })
       .from(matches)
@@ -55,7 +55,7 @@ export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
       { matchId, lastSeq },
       "Demo simulator state restored",
     );
-    return restoredState;
+    return { state: restoredState, seq: lastSeq };
   };
 
   const persistNextBall = async (matchId: string): Promise<Ball | null> => {
@@ -67,8 +67,8 @@ export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
       states.set(matchId, state);
     }
 
-    const generated = createNextDemoDelivery(state);
-    const result = await persistBall(matchId, generated.delivery);
+    const generated = createNextDemoDelivery(state.state);
+    const result = await persistBall(matchId, generated.delivery, state.seq);
 
     if (!result) {
       states.delete(matchId);
@@ -79,7 +79,7 @@ export function createDemoSimulator(logger: FastifyBaseLogger): DemoSimulator {
 
     // Advance counters only after persistence succeeds. Failed writes leave the
     // generator at the same delivery position for its next attempt.
-    states.set(matchId, generated.nextState);
+    states.set(matchId, { state: generated.nextState, seq: savedBall.seq });
     publishBall(savedBall);
     if (result.predictionScored) {
       publishPredictionScored({
